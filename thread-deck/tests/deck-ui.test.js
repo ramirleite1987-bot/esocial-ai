@@ -84,7 +84,7 @@ function runtime(seed) {
              cacheData: o cache já guarda uma cópia do documento, que chega antes da do servidor. */
           const cached = (seed.cacheFirst || []).includes(p);
           const copy = (seed.cacheData || {})[p];
-          if (cached || copy) setTimeout(() => next({ id: p.split("/").pop(), exists: !!copy, data: () => (copy ? clone(copy) : undefined), metadata: { fromCache: true, hasPendingWrites: false } }), 0);
+          if (cached || copy) setTimeout(() => next({ id: p.split("/").pop(), exists: !!copy, data: () => (copy ? clone(copy) : undefined), metadata: { fromCache: true, hasPendingWrites: false } }), (seed.cacheDelay || {})[p] || 0);
           setTimeout(() => next(docSnap(p)), delay[p] || (cached || copy ? 400 : 0));
           return () => {};
         },
@@ -117,9 +117,17 @@ function runtime(seed) {
             const p = c + "/auto" + ++n;
             /* __failAdd: quantas das próximas gravações o banco recusa. __failAddLate: a recusada aparece antes como
                gravação pendente e depois é desfeita, como num cliente que mostra a escrita local na hora.
-               __addDelay: a resposta do banco demora (ms). */
+               __addDelay: a resposta do banco demora (ms). __addLocal: a escrita aparece na coleção na hora e a
+               confirmação chega depois, sem nova entrega da coleção. */
             const fail = window.__failAdd > 0;
             if (fail) window.__failAdd--;
+            if (window.__addLocal && !fail) {
+              store[p] = clone(d);
+              window.__writes.push(p);
+              emit(p);
+              if (window.__addDelay) await new Promise((r) => setTimeout(r, window.__addDelay));
+              return db.doc(p);
+            }
             const late = fail && window.__failAddLate;
             if (late) {
               store[p] = clone(d);
@@ -206,13 +214,13 @@ async function open(opts = {}) {
   /* As fontes vêm da rede: sem elas a página usa as de reserva, e o teste não depende de conexão. */
   await ctx.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.abort());
   const page = await ctx.newPage();
-  if (opts.clock) await page.clock.install();
+  if (opts.clock) await page.clock.install(typeof opts.clock === "number" ? { time: opts.clock } : undefined); /* número = a hora em que o relógio da página começa */
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   if (opts.runtime !== false) {
     const store = { "deck/snapshot": snapshot(), "deck/config": { sync_trigger_id: "trig_sync01" }, ...(opts.store || {}) };
     Object.keys(store).forEach((k) => store[k] === null && delete store[k]);
-    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, errorAfter: opts.errorAfter, errorLate: opts.errorLate, desktop: opts.desktop, cacheFirst: opts.cacheFirst, cacheData: opts.cacheData, hot: opts.hot, useDelay: opts.useDelay });
+    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, errorAfter: opts.errorAfter, errorLate: opts.errorLate, desktop: opts.desktop, cacheFirst: opts.cacheFirst, cacheData: opts.cacheData, cacheDelay: opts.cacheDelay, hot: opts.hot, useDelay: opts.useDelay });
   }
   await page.goto(PAGE);
   /* wait: seletor a esperar antes de devolver a página (false = não esperar nada). */
@@ -1629,6 +1637,272 @@ test("sincronizar só com o cache na tela: leitura velha do servidor é ponto de
   await s.page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
   assert.match(await s.page.locator(".toast").last().textContent(), /Snapshot atualizado: 5 threads/);
   await s.close();
+});
+
+test("botão de cartão que o quadro empurra com o ponteiro apertado: o clique vale para o botão apertado", async () => {
+  const { page, errors, close } = await open();
+  const [up, other, low] = [SIDS[2], SIDS[0], SIDS[3]]; /* na coluna Para revisar, a terceira fica acima da quarta */
+  for (const sid of [up, other, low]) await page.locator(`.card[data-sid="${sid}"] [data-act="pick"]`).first().click();
+  await page.fill("#draft", "Resumo, por favor.");
+  await page.evaluate(() => (window.__delay = 900));
+  await page.click("#btn-send");
+  await page.waitForFunction(() => window.__calls.length === 1);
+  const btn = page.locator(`.col[data-col="review"] .card[data-sid="${low}"] [data-act="pick"]`);
+  const box = await press(page, btn);
+  /* A chamada da thread de cima termina: o cartão dela ganha a linha do envio e empurra o de baixo, com o botão apertado. */
+  await page.waitForFunction((sid) => window.__calls.length === 2 && !!document.querySelector(`.col[data-col="review"] .card[data-sid="${sid}"] .sent`), up);
+  assert.ok((await btn.boundingBox()).y - box.y > box.height, "o botão saiu de baixo do ponteiro");
+  await page.mouse.up();
+  assert.deepEqual(await page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.sid)), [up, other]);
+  await sendDone(page);
+  assert.deepEqual(await sentTo(page), [up, other], "a thread tirada não recebe");
+  assert.match(await page.locator(".toast", { hasText: "Mensagem agendada" }).textContent(), /em 2 threads .*1 thread tirada da lista não recebeu/);
+  /* O mesmo num toque: o clique é entregue ao que está debaixo do dedo depois que o quadro andou. E o contrário:
+     ponteiro que saiu do lugar entre apertar e soltar não vale como clique no botão. */
+  const tap = (dx) =>
+    page.evaluate(
+      ([sid, shift]) => {
+        const card = document.querySelector(`.col[data-col="review"] .card[data-sid="${sid}"]`);
+        const b = card.querySelector('[data-act="pick"]').getBoundingClientRect();
+        const at = { bubbles: true, clientX: b.left + b.width / 2, clientY: b.top + b.height / 2 };
+        card.querySelector('[data-act="pick"]').dispatchEvent(new PointerEvent("pointerdown", at));
+        card.querySelector(".card-title").dispatchEvent(new MouseEvent("click", { ...at, detail: 1, clientX: at.clientX + shift }));
+        return [...document.querySelectorAll(".rcpt")].map((e) => e.dataset.sid);
+      },
+      [low, dx],
+    );
+  assert.deepEqual(await tap(40), [], "ponteiro que andou 40 px: nada");
+  assert.deepEqual(await tap(0), [low], "ponteiro parado: vale o botão apertado");
+  /* Um aperto que não virou clique não sobra para o clique seguinte, feito pelo teclado em outro botão, nem
+     quando o clique do teclado informa a mesma posição do aperto. */
+  const byKeyboard = page.locator('.col[data-col="needs"] [data-act="pick"]');
+  await page.evaluate(() => document.addEventListener("click", (e) => (window.__lastClick = [e.detail, e.clientX, e.clientY]), true));
+  await byKeyboard.focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.sid)), [low, other]);
+  const [detail, x, y] = await page.evaluate(() => window.__lastClick);
+  assert.equal(detail, 0, "clique vindo do teclado");
+  await page.evaluate(
+    ([sid, cx, cy]) => document.querySelector(`.col[data-col="review"] .card[data-sid="${sid}"] [data-act="pick"]`).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: cx, clientY: cy })),
+    [low, x, y],
+  );
+  await byKeyboard.focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.sid)), [low], "o Enter vale para o botão em foco");
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("envio que passa das 12 horas enquanto o banco confirma outro registro também sai sozinho", async () => {
+  const t0 = Date.now();
+  /* Um envio incerto de quase 12 horas atrás: passa do prazo 45 s depois de a página abrir. */
+  const store = { "sent/a": sentDoc(SIDS[2], "unknown", t0 - 12 * 3600e3 + 45e3) };
+  const { page, close } = await open({ clock: t0, store, hot: { draft: "Pode seguir.", recipients: [SIDS[0]] } });
+  await page.waitForFunction(() => document.querySelectorAll(".rcpt").length === 1 && !!document.querySelector(".card .sent"));
+  /* O banco mostra a escrita na hora e confirma 2,5 s depois, sem entregar a coleção de novo. O envio é registrado
+     1,5 s antes do prazo do envio antigo, e a confirmação chega 1 s depois dele, antes do relógio de 20 s. */
+  await page.clock.pauseAt(t0 + 43.5e3);
+  await page.evaluate(() => ((window.__addLocal = true), (window.__addDelay = 2500)));
+  await page.click("#btn-send");
+  await page.waitForFunction(() => window.__calls.length === 1 && !!document.querySelector('.col[data-col="needs"] .sent'));
+  assert.match((await sentLineOf(page, SIDS[2]))[0], /envio incerto às/, "ainda dentro das 12 horas");
+  await page.clock.runFor(3e3);
+  await page.clock.runFor(20e3);
+  assert.deepEqual(await sentLineOf(page, SIDS[2]), [], "passou das 12 horas com a página parada");
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /agendada para/);
+  await close();
+});
+
+test("sincronizar sem nada na tela: a primeira leitura é o ponto de partida, a qualquer hora da visita e venha de onde vier", async () => {
+  const syncing = (page) => page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  const waitingStill = async (page) => {
+    assert.match(await page.locator("#btn-sync").textContent(), /Sincronizando/);
+    assert.equal(await page.locator(".toast", { hasText: "Snapshot atualizado" }).count(), 0);
+  };
+  const result = (page) => page.evaluate((d) => window.__setDoc("deck/snapshot", { ...d, synced_at: new Date().toISOString() }), { ...snapshot(), sessions: snapshot().sessions.slice(0, 2) });
+  /* O snapshot demora 200 s para chegar e o clique vem aos 31 s, sem nada na tela: o que chega, quase 3 minutos
+     depois do clique, é o snapshot gravado antes dele. */
+  let s = await open({ clock: true, delay: { "deck/snapshot": 200e3 }, wait: false });
+  await s.page.waitForFunction(() => window.claude && document.getElementById("btn-sync"));
+  await s.page.clock.runFor(31e3);
+  assert.equal(await s.page.locator(".card").count(), 0);
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.clock.runFor(170e3);
+  await s.page.waitForSelector(".card");
+  await waitingStill(s.page);
+  await result(s.page);
+  await s.page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  assert.match(await s.page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
+  await s.close();
+  /* A primeira leitura de todas vem do cache, depois do clique: é ponto de partida, e a do servidor, que chega em
+     seguida com um snapshot mais novo mas anterior ao clique, também. */
+  const old = { ...snapshot(), synced_at: iso(300), sessions: snapshot().sessions.slice(0, 3) };
+  s = await open({ cacheData: { "deck/snapshot": old }, cacheDelay: { "deck/snapshot": 1200 }, delay: { "deck/snapshot": 2400 }, wait: false });
+  await s.page.waitForFunction(() => window.claude && document.getElementById("btn-sync"));
+  await s.page.waitForTimeout(300);
+  assert.equal(await s.page.locator(".card").count(), 0);
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.waitForFunction(() => document.querySelectorAll('.col[data-col="review"] .card').length === 1); /* chegou a cópia em cache */
+  await waitingStill(s.page);
+  await s.page.waitForFunction(() => document.querySelectorAll('.col[data-col="review"] .card').length === 2); /* chegou a do servidor */
+  await s.page.waitForTimeout(150);
+  await waitingStill(s.page);
+  await result(s.page);
+  await s.page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  await s.close();
+});
+
+test("sincronizar logo ao abrir num aparelho de relógio adiantado: o resultado que chega minutos depois termina a espera", async () => {
+  /* O relógio da página está 10 minutos à frente do de quem grava o snapshot. O servidor guarda o mesmo que o
+     cache e só entrega alguma coisa quando o snapshot muda: a primeira leitura do servidor é o próprio resultado,
+     com um horário que, por este relógio, é anterior ao clique. */
+  const old = { ...snapshot(), synced_at: iso(300) };
+  const { page, close } = await open({ clock: Date.now() + 10 * 60e3, store: { "deck/snapshot": old }, cacheData: { "deck/snapshot": old }, delay: { "deck/snapshot": 3600e3 } });
+  await page.click("#btn-sync");
+  await page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  await page.clock.runFor(6 * 60e3);
+  assert.match(await page.locator("#btn-sync").textContent(), /Sincronizando/);
+  await page.evaluate((d) => window.__setDoc("deck/snapshot", d), { ...snapshot(), synced_at: new Date(Date.now() + 6 * 60e3).toISOString(), sessions: snapshot().sessions.slice(0, 2) });
+  await page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  assert.match(await page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
+  await close();
+});
+
+test("sincronizar: snapshot novo com horário anterior ao clique termina a espera quando a leitura do servidor já chegou", async () => {
+  const syncing = (page) => page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  const done = async (page) => {
+    await page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar", null, { timeout: 4000 });
+    assert.match(await page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
+  };
+  /* Gravado 1 minuto antes do clique pelo relógio deste aparelho (adiantado), e mais novo que o da tela (2 minutos). */
+  const result = () => ({ ...snapshot(), synced_at: iso(1), sessions: snapshot().sessions.slice(0, 2) });
+  /* Clique antes da leitura do servidor: ela vira o ponto de partida, e a espera provisória acaba ali. */
+  let s = await open({ cacheData: { "deck/snapshot": { ...snapshot(), synced_at: iso(300), sessions: snapshot().sessions.slice(0, 3) } }, delay: { "deck/snapshot": 1200 } });
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.waitForFunction(() => document.querySelectorAll('.col[data-col="review"] .card').length === 2);
+  await s.page.waitForTimeout(150);
+  assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
+  await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), result());
+  await done(s.page);
+  await s.close();
+  /* Clique com a leitura do servidor já na tela, ainda nos primeiros 30 s da visita: a espera nunca é provisória. */
+  s = await open();
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), result());
+  await done(s.page);
+  await s.close();
+});
+
+test("sincronizar aos 20 s da visita só com o cache na tela: a leitura velha do servidor ainda é ponto de partida", async () => {
+  const old = { ...snapshot(), synced_at: iso(300), sessions: snapshot().sessions.slice(0, 3) };
+  const { page, close } = await open({ clock: true, cacheData: { "deck/snapshot": old }, delay: { "deck/snapshot": 28e3 } });
+  await page.clock.runFor(20e3);
+  assert.equal(await page.locator('.col[data-col="review"] .card').count(), 1, "só o cache na tela");
+  await page.click("#btn-sync");
+  await page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  await page.clock.runFor(9e3);
+  assert.equal(await page.locator('.col[data-col="review"] .card').count(), 2, "a leitura do servidor chegou");
+  assert.match(await page.locator("#btn-sync").textContent(), /Sincronizando/);
+  assert.equal(await page.locator(".toast", { hasText: "Snapshot atualizado" }).count(), 0);
+  await close();
+});
+
+test("tentativa depois de um registro com horário adiantado: o cartão mostra a hora deste aparelho, e o horário de outra thread não interfere", async () => {
+  const ahead = Date.now() + 2 * 3600e3;
+  /* Outro aparelho, com o relógio 2 horas adiantado, registrou um envio incerto para a primeira thread e um envio para a terceira. */
+  const store = { "sent/a": sentDoc(SIDS[0], "unknown", ahead), "sent/b": sentDoc(SIDS[2], "scheduled", ahead + 3600e3) };
+  const { page, close } = await open({ store, hot: { draft: "De novo.", recipients: [SIDS[0]] } });
+  await page.waitForSelector('.rcpt[data-state="unknown"]');
+  const clock = (t) => page.evaluate((x) => window.DeckCore.clock(x), t);
+  const attempt = async (fail, label) => {
+    const from = Date.now();
+    await page.evaluate((e) => (window.__failNext = e), fail);
+    await page.click("#btn-send");
+    await sendDone(page);
+    const line = (await sentLineOf(page, SIDS[0]))[0];
+    const shown = (new RegExp(label + " às (\\d\\d:\\d\\d)").exec(line) || [])[1];
+    assert.ok([await clock(from), await clock(Date.now())].includes(shown), label + ": mostra a hora da tentativa, não a do outro aparelho (" + line + ")");
+  };
+  await attempt({ code: "upstream_error", message: "" }, "envio incerto");
+  await attempt({ code: "tool_error", message: "nope" }, "não enviada");
+  const docs = () => page.evaluate(() => Object.entries(window.__store).filter(([k]) => /^sent\/auto/.test(k)).map(([, v]) => v));
+  let mine = await docs();
+  assert.equal(mine.length, 2);
+  for (const d of mine) {
+    assert.ok(Date.parse(d.at) > ahead, "a chave de ordem fica depois do último registro conhecido para a thread");
+    assert.ok(Math.abs(Date.parse(d.sent_at) - Date.now()) < 30e3, "o horário guardado para mostrar é o de verdade");
+  }
+  /* Registro lido do banco (uma tentativa feita em outra aba, 3 horas atrás): a linha mostra o horário guardado
+     para mostrar, não a chave de ordem. */
+  const real = Date.now() - 3 * 3600e3;
+  await page.evaluate((d) => window.__setDoc("sent/outra", d), { ...sentDoc(SIDS[0], "failed", ahead + 60e3, "De outra aba"), sent_at: new Date(real).toISOString() });
+  await page.waitForFunction(() => /De outra aba$/.test(document.querySelector('.col[data-col="needs"] .sent').textContent));
+  assert.equal(/não enviada às (\d\d:\d\d)/.exec((await sentLineOf(page, SIDS[0]))[0])[1], await clock(real));
+  /* Envio para uma thread sem registro nenhum: o horário adiantado da terceira thread não passa para ela. */
+  await page.locator('.col[data-col="working"] [data-act="reply"]').click();
+  await page.fill("#draft", "Tudo certo?");
+  await page.click("#btn-send");
+  await sendDone(page);
+  mine = (await docs()).filter((d) => d.sid === SIDS[1]);
+  assert.equal(mine.length, 1);
+  assert.ok(Math.abs(Date.parse(mine[0].at) - Date.now()) < 30e3, "sem registro anterior, a chave de ordem é a hora do envio");
+  await close();
+});
+
+test("registro novo não fica escondido atrás de um mais antigo da mesma thread enquanto o banco não confirma", async () => {
+  const store = { "sent/a": sentDoc(SIDS[0], "scheduled", Date.now() - 3600e3, "Antiga.") };
+  const { page, close } = await open({ store, hot: { draft: "Nova.", recipients: [SIDS[0]] } });
+  const shows = (re, ms) => page.waitForFunction((src) => new RegExp(src).test((document.querySelector('.col[data-col="needs"] .sent') || {}).textContent || ""), re, { timeout: ms });
+  await shows("Antiga\\.$", 5000);
+  await page.evaluate(() => (window.__addDelay = 5000)); /* o banco leva 5 s para aceitar o registro novo */
+  await page.click("#btn-send");
+  await shows("Nova\\.$", 3000);
+  assert.equal(await page.evaluate(() => Object.keys(window.__store).filter((k) => k.startsWith("sent/")).length), 1, "o banco ainda não tem o registro novo");
+  await close();
+});
+
+test("envio para várias threads com o banco lento: o cartão de quem já recebeu mostra o envio antes de o resto terminar", async () => {
+  const { page, close } = await open();
+  await page.evaluate(() => (window.__addDelay = 20e3));
+  await pick(page, 1);
+  assert.equal(await page.locator("#rcpts").textContent(), "Thread travada", "com destinatário na caixa, a dica sai");
+  await pick(page, 0);
+  for (const sid of SIDS.slice(1, 3)) await page.locator(`.card[data-sid="${sid}"] [data-act="pick"]`).first().click();
+  await page.fill("#draft", "Resumo, por favor.");
+  await page.evaluate(() => (window.__delay = 900));
+  await page.click("#btn-send");
+  await page.waitForFunction(() => window.__calls.length === 2);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /agendada para/, "a primeira thread já mostra o envio com a segunda chamada em andamento");
+  assert.equal(await page.evaluate(() => Object.keys(window.__store).filter((k) => k.startsWith("sent/")).length), 0);
+  await close();
+});
+
+test("envio incerto com destinatário tirado no meio: um ponto só antes da contagem", async () => {
+  const { page, close } = await open();
+  await page.evaluate(() => (window.__failNext = { code: "upstream_error", message: "" }));
+  await pickTwoAndSend(page, "Resumo, por favor.");
+  await page.locator('.rcpt[data-state="pending"] [data-act="rcpt-del"]').click();
+  await sendDone(page);
+  const text = await page.locator('.toast[data-tone="crit"]').textContent();
+  assert.match(text, /[^.]\. 1 thread tirada da lista não recebeu\.$/);
+  assert.doesNotMatch(text, /\.\./);
+  await close();
+});
+
+test("envio em andamento: registro incerto vindo de outra aba não muda o estado de quem este envio já entregou", async () => {
+  const { page, close } = await open();
+  await pickAndSend(page, 3, "Resumo, por favor.", 900);
+  await page.waitForFunction(() => window.__calls.length === 2);
+  await page.evaluate((d) => window.__setDoc("sent/outra", d), sentDoc(SIDS[0], "unknown", Date.now() + 60e3, "De outra aba"));
+  await page.waitForFunction((sid) => /De outra aba/.test((document.querySelector('.card[data-sid="' + sid + '"] .sent') || {}).textContent || ""), SIDS[0]);
+  assert.deepEqual((await chips(page))[0], ["ok", false]);
+  await sendDone(page);
+  assert.deepEqual(await sentTo(page), SIDS.slice(0, 3));
+  await close();
 });
 
 test("recarga antes de as threads carregarem: os destinatários guardados continuam guardados", async () => {

@@ -9,6 +9,8 @@
   var SENT_KEEP_MS = 14 * 86400e3;
   var SENT_SHOW_MS = 12 * 3600e3;
   var SYNC_SETTLE = 30e3; /* só neste começo da visita a tela pode mostrar uma cópia em cache que o servidor ainda vai trocar */
+  var SYNC_LATE = 120e3; /* nenhuma primeira leitura demora isso depois do clique; uma sincronização demora mais */
+  var PRESS_SLOP = 6; /* px: até aqui o ponteiro não saiu do lugar entre apertar e soltar */
 
   var S = {
     sessions: [],
@@ -378,7 +380,7 @@
   function sentLine(s, now) {
     var m = latestSent(s.id, now);
     if (!m) return null;
-    var head = m.status === "scheduled" ? "Você · agendada para " + Core.clock(m.runAt) : m.status === "unknown" ? "Você · envio incerto às " + Core.clock(m.at) : "Você · não enviada às " + Core.clock(m.at);
+    var head = m.status === "scheduled" ? "Você · agendada para " + Core.clock(m.runAt) : m.status === "unknown" ? "Você · envio incerto às " + Core.clock(m.ts || m.at) : "Você · não enviada às " + Core.clock(m.ts || m.at);
     return h("div", { class: "sent", "data-status": m.status }, h("b", { text: head }), clip(m.text, 160));
   }
 
@@ -420,7 +422,7 @@
   /* Tudo de que o desenho do cartão depende, fora o tempo relativo (esse é atualizado no próprio nó). */
   function cardSig(s, now) {
     var m = latestSent(s.id, now);
-    return JSON.stringify([s, S.recipients.indexOf(s.id) !== -1, S.layout.pins.indexOf(s.id) !== -1, m ? [m.status, m.at, m.runAt, m.text] : 0]);
+    return JSON.stringify([s, S.recipients.indexOf(s.id) !== -1, S.layout.pins.indexOf(s.id) !== -1, m ? [m.status, m.at, m.ts, m.runAt, m.text] : 0]);
   }
 
   function stateBlock(iconName, title, text) {
@@ -839,10 +841,12 @@
         return !stored[sentKey(m)];
       }),
     );
-    S.sentShown = countShown(Date.now());
   }
 
+  /* A contagem do que está à vista só é anotada aqui, junto com o desenho: é por ela que o relógio de 20 s sabe
+     que um envio passou das 12 horas e precisa sair da tela. */
   function showSent() {
+    S.sentShown = countShown(Date.now());
     if (!S.snap.loaded) return;
     renderBoard();
     renderRecipients(); /* a marca de envio incerto depende do registro */
@@ -850,8 +854,10 @@
 
   /* O envio aparece na hora, sem esperar o banco devolver o registro. */
   function logSent(m) {
-    /* O horário nunca fica atrás do último envio conhecido para a mesma thread (relógio corrigido para trás, ou
-       outro aparelho adiantado): é a ordem dos horários que diz qual foi o último. */
+    /* `at` é a chave de ordem: nunca fica atrás do último envio conhecido para a mesma thread (relógio corrigido
+       para trás, ou outro aparelho adiantado), porque é a ordem que diz qual foi o último. O horário de verdade,
+       que o cartão mostra, fica em `ts`. */
+    m.ts = m.at;
     S.sent.forEach(function (x) {
       if (x.sid === m.sid && x.at >= m.at) m.at = x.at + 1;
     });
@@ -859,7 +865,7 @@
     mergeSent();
     showSent();
     if (!S.db) return;
-    var doc = { sid: m.sid, title: clip(m.title, 200), text: String(m.text).slice(0, 1000), at: new Date(m.at).toISOString(), run_at: new Date(m.runAt).toISOString(), status: m.status };
+    var doc = { sid: m.sid, title: clip(m.title, 200), text: String(m.text).slice(0, 1000), at: new Date(m.at).toISOString(), sent_at: new Date(m.ts).toISOString(), run_at: new Date(m.runAt).toISOString(), status: m.status };
     if (m.triggerId) doc.trigger_id = m.triggerId;
     if (m.error) doc.error = clip(m.error, 300);
     S.db
@@ -1007,7 +1013,7 @@
     if (!S.syncTriggerId) return toast(S.configError ? "Não consegui ler a configuração da sincronização. Recarregue o painel." : "A sincronização ainda não foi ligada a este painel. " + ask, S.configError ? "crit" : null);
     if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
     if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
-    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server && Date.now() - S.dbSince < SYNC_SETTLE, timer: 0, ticker: 0 };
+    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server && (!S.snap.loaded || Date.now() - S.dbSince < SYNC_SETTLE), timer: 0, ticker: 0 };
     renderSync();
     S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
       function () {
@@ -1055,12 +1061,18 @@
   function applySnapshot(data, cached) {
     var snap = Core.parseSnapshot(data);
     var waiting = S.sync.state !== "idle";
-    if (waiting && S.sync.provisional && !cached) {
-      /* A sincronização foi pedida logo ao abrir, antes de a leitura do servidor chegar (na tela havia só a cópia
-         em cache, ou nada). Esta leitura é o ponto de partida da espera, a não ser que o snapshot dela tenha sido
-         gravado depois do clique: aí ela já é o resultado, e segue para a regra normal logo abaixo. */
-      S.sync.provisional = false;
-      if (!(snap.syncedAt > S.sync.since)) {
+    var first = !S.snap.loaded;
+    if (waiting && S.sync.provisional && (!cached || first)) {
+      /* A sincronização foi pedida antes de a leitura do servidor chegar (na tela havia só a cópia em cache, ou
+         nada). Esta leitura é o ponto de partida da espera, a não ser que o snapshot dela tenha sido gravado depois
+         do clique: aí ela já é o resultado, e segue para a regra normal logo abaixo.
+         Essa comparação junta dois relógios (o de quem gravou e o deste aparelho). Por isso, com uma cópia na tela,
+         uma leitura que chega mais de 2 minutos depois do clique também segue para a regra normal: a primeira
+         leitura não demora isso, e é assim que o resultado termina a espera num aparelho de relógio adiantado.
+         A primeira leitura de todas, vinda do cache, ainda não é a do servidor: a espera por ela continua. */
+      if (!cached) S.sync.provisional = false;
+      var late = !first && Date.now() - S.sync.since >= SYNC_LATE;
+      if (!(snap.syncedAt > S.sync.since) && !late) {
         S.sync.baseline = snap.syncedAt;
         waiting = false;
       }
@@ -1178,7 +1190,7 @@
               qs.docs.forEach(function (d) {
                 var v = d.data() || {};
                 var at = Date.parse(v.at) || 0;
-                if (now - at <= SENT_KEEP_MS && Core.isSessionId(v.sid)) S.sentStored.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
+                if (now - at <= SENT_KEEP_MS && Core.isSessionId(v.sid)) S.sentStored.push({ sid: v.sid, text: String(v.text || ""), at: at, ts: Date.parse(v.sent_at) || at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
               });
               mergeSent();
               showSent();
@@ -1455,9 +1467,25 @@
   /* ---------- eventos ---------- */
 
   function bindUi() {
+    /* O botão de cartão que o ponteiro apertou. Se o quadro anda com o botão apertado (o cartão de cima ganha a
+       linha do envio), o navegador entrega o clique a outro elemento, e o pedido se perderia: tirar uma thread do
+       envio não pode falhar em silêncio. Com o ponteiro parado entre apertar e soltar, vale o botão apertado;
+       arrastar o ponteiro para fora dele continua cancelando o clique. */
+    var pressed = null;
+    document.addEventListener(
+      "pointerdown",
+      function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest("#board .card [data-act]") : null;
+        pressed = btn ? { btn: btn, x: e.clientX, y: e.clientY } : null;
+      },
+      true,
+    );
     $("board").addEventListener("click", function (e) {
       var btn = near(e, "[data-act]");
-      var card = near(e, ".card");
+      var held = pressed;
+      pressed = null;
+      if (held && held.btn !== btn && e.detail !== 0 && held.btn.isConnected && !held.btn.disabled && Math.abs(e.clientX - held.x) <= PRESS_SLOP && Math.abs(e.clientY - held.y) <= PRESS_SLOP) btn = held.btn;
+      var card = btn && btn.closest(".card");
       if (!btn || !card) return;
       var sid = card.dataset.sid;
       if (btn.dataset.act === "reply") {
