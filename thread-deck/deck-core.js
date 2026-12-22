@@ -371,9 +371,11 @@
       });
     };
     while (taken(id)) id = base + "-" + n++;
-    col.id = id;
+    /* Mesma ordem de chaves de sanitizeLayout: o arranjo na tela e a cópia salva dele têm de ser iguais como texto. */
+    var made = { id: id, type: col.type };
+    if (col.arg !== undefined) made.arg = col.arg;
     var next = clone(layout);
-    next.columns.push(col);
+    next.columns.push(made);
     return next;
   }
 

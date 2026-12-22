@@ -204,14 +204,18 @@ body.drag-thread .col[data-type="pinned"] .col-icon { background: var(--accent);
 body.drag-thread .rcpts { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent); color: var(--text); }
 .rcpt { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; height: 26px; padding: 0 2px 0 9px; border-radius: 7px; background: var(--raised); font-size: 12.5px; font-weight: 500; }
 .rcpt > span { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rcpt.locked { padding-right: 9px; }
 .rcpt[data-state="pending"] { opacity: .65; }
-.rcpt[data-state="sending"] { box-shadow: inset 0 0 0 1px var(--accent); }
 .rcpt[data-state="ok"] { box-shadow: inset 0 0 0 1px var(--ok); }
 .rcpt[data-state="fail"] { box-shadow: inset 0 0 0 1px var(--crit); }
 .rcpt[data-state="unknown"] { box-shadow: inset 0 0 0 1px var(--warn); }
 .rcpt button { width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--faint); }
 .rcpt button:hover { color: var(--text); background: var(--panel); }
+.rcpt button .g-ok, .rcpt button .g-spin { display: none; }
+.rcpt.locked button, .rcpt.locked button:hover { background: transparent; color: var(--faint); cursor: default; }
+.rcpt.locked button .g-x { display: none; }
+.rcpt.locked[data-state="ok"] button .g-ok { display: grid; color: var(--ok); }
+.rcpt.locked[data-state="sending"] button .g-spin { display: block; }
+.g-spin { width: 11px; height: 11px; border: 1.5px solid var(--line); border-top-color: var(--accent); border-radius: 50%; }
 #draft { width: 100%; min-height: 60px; resize: none; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); line-height: 1.4; }
 #draft:focus { outline: 0; border-color: var(--accent); }
 .send-col { display: flex; flex-direction: column; justify-content: flex-end; }
@@ -238,6 +242,7 @@ body.drag-thread .rcpts { border-color: var(--accent); background: color-mix(in 
 @media (prefers-reduced-motion: no-preference) {
   .state[data-b="working"]::before { animation: pulse 1.8s ease-in-out infinite; }
   .spin { animation: spin 1.1s linear infinite; }
+  .g-spin { animation: spin .9s linear infinite; }
   @keyframes pulse { 50% { opacity: .35; } }
   @keyframes spin { to { transform: rotate(360deg); } }
 }

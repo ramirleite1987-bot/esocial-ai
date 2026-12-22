@@ -8,11 +8,12 @@
   var LAYOUT_WAIT = 12e3;
   var SENT_KEEP_MS = 14 * 86400e3;
   var SENT_SHOW_MS = 12 * 3600e3;
+  var SYNC_SETTLE = 30e3;
 
   var S = {
     sessions: [],
     byId: Object.create(null),
-    snap: { loaded: false, syncedAt: 0, missing: false, slow: false, error: "" },
+    snap: { loaded: false, syncedAt: 0, missing: false, slow: false, error: "", server: false },
     example: false,
     exampleWhy: "",
     layout: Core.defaultLayout(),
@@ -29,11 +30,12 @@
     mcp: null,
     caps: { mcp: null, tools: null },
     syncTriggerId: "",
-    sync: { state: "idle", since: 0, baseline: 0, timer: 0, ticker: 0 },
+    sync: { state: "idle", since: 0, baseline: 0, provisional: false, timer: 0, ticker: 0 },
     sending: false,
     sendCancel: null,
     restore: null,
     configLoaded: false,
+    dbWait: true,
   };
 
   var $ = function (id) {
@@ -100,6 +102,23 @@
     });
     for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
     return el;
+  }
+
+  function setAttr(el, name, value) {
+    if (value == null || value === false) {
+      if (el.hasAttribute(name)) el.removeAttribute(name);
+    } else if (el.getAttribute(name) !== String(value)) el.setAttribute(name, String(value));
+  }
+
+  /* Põe `nodes` como filhos de `parent` mexendo só no que mudou. Um nó que continua na lista não sai do documento:
+     o clique que começou nele termina nele, e o foco fica onde estava. */
+  function syncChildren(parent, nodes) {
+    Array.prototype.slice.call(parent.childNodes).forEach(function (node) {
+      if (nodes.indexOf(node) === -1) parent.removeChild(node);
+    });
+    nodes.forEach(function (node, i) {
+      if (parent.childNodes[i] !== node) parent.insertBefore(node, parent.childNodes[i] || null);
+    });
   }
 
   function clip(text, n) {
@@ -394,6 +413,12 @@
     );
   }
 
+  /* Tudo de que o desenho do cartão depende, fora o tempo relativo (esse é atualizado no próprio nó). */
+  function cardSig(s, now) {
+    var m = latestSent(s.id, now);
+    return JSON.stringify([s, S.recipients.indexOf(s.id) !== -1, S.layout.pins.indexOf(s.id) !== -1, m ? [m.status, m.at, m.runAt, m.text] : 0]);
+  }
+
   function stateBlock(iconName, title, text) {
     return h("div", { class: "empty" }, h("div", { class: "tile" }, icon(iconName, 24)), h("h3", { text: title }), h("p", { text: text }));
   }
@@ -444,8 +469,27 @@
       ce.body.replaceChildren(S.query.trim() ? stateBlock("search", "Nada com esse filtro", "Nenhuma thread desta coluna combina com “" + clip(S.query, 40) + "”.") : stateBlock(ce.meta.icon, ce.meta.emptyTitle, ce.meta.emptyText));
       return;
     }
+    var now = Date.now();
+    var old = Object.create(null);
+    Array.prototype.forEach.call(ce.body.children, function (el) {
+      if (el.cardSig) old[el.dataset.sid] = el;
+    });
     var top = ce.body.scrollTop;
-    ce.body.replaceChildren.apply(ce.body, list.map(cardEl));
+    syncChildren(
+      ce.body,
+      list.map(function (s) {
+        var sig = cardSig(s, now);
+        var el = old[s.id];
+        if (el && el.cardSig === sig) {
+          var t = el.querySelector("time[data-ts]");
+          if (t) setText(t, Core.relTime(now, s.updatedAt));
+          return el;
+        }
+        el = cardEl(s);
+        el.cardSig = sig;
+        return el;
+      }),
+    );
     ce.body.scrollTop = top;
   }
 
@@ -616,50 +660,70 @@
     strip.scrollLeft = scroll;
   }
 
-  /* Estado do destinatário. A marca de envio incerto vem do registro de envios, não só deste envio:
-     assim ela continua lá depois de trocar a lista ou recarregar a página, enquanto o último envio for o incerto. */
-  function rcptStateOf(id) {
-    if (S.rcptState[id]) return S.rcptState[id];
-    var m = latestSent(id, Date.now());
-    return m && m.status === "unknown" ? "unknown" : null;
+  /* O último envio para a thread que não foi uma falha definitiva ficou incerto? Vale por 12 horas. */
+  function uncertainSent(sid, now) {
+    var best = null;
+    S.sent.forEach(function (m) {
+      if (m.sid === sid && m.status !== "failed" && now - m.at < SENT_SHOW_MS && (!best || m.at > best.at)) best = m;
+    });
+    return !!best && best.status === "unknown";
   }
 
+  /* Estado do destinatário. A marca de envio incerto vem do registro de envios, não só deste envio: ela continua
+     depois de trocar a lista ou recarregar a página, até um envio seguinte para a thread ser confirmado. */
+  function rcptStateOf(id) {
+    return S.rcptState[id] || (uncertainSent(id, Date.now()) ? "unknown" : null);
+  }
+
+  var RCPT_NOTE = {
+    pending: " · na fila deste envio",
+    sending: " · enviando agora",
+    ok: " · mensagem agendada",
+    fail: " · não enviada",
+    unknown: " · envio incerto: confira a thread antes de repetir",
+  };
+
+  function rcptEl(id) {
+    /* Um botão só por destinatário: X enquanto dá para tirar; durante o envio vira o sinal de "enviando" ou "enviada". */
+    var btn = h("button", { type: "button", "data-act": "rcpt-del", "data-sid": id }, h("span", { class: "g-x" }, icon("x", 12)), h("span", { class: "g-ok" }, icon("check", 12)), h("i", { class: "g-spin" }));
+    return h("span", { class: "rcpt", "data-sid": id }, h("span", { class: "rcpt-name" }), btn);
+  }
+
+  /* Atualiza cada destinatário no próprio nó. Recriar os nós a cada passo do envio engolia o clique no X que
+     estivesse no meio do caminho (o botão apertado sumia antes de ser solto) e tirava o foco do teclado. */
   function renderRecipients() {
     var box = $("rcpts");
-    var rows = S.recipients.map(function (id) {
-      var s = S.byId[id];
-      return { id: id, title: s ? s.title : id, state: rcptStateOf(id) };
-    });
-    var sig = JSON.stringify([S.sending, rows]);
-    if (box.dataset.sig === sig) return; /* nada mudou: os nós ficam (o foco pode estar num deles) */
-    box.dataset.sig = sig;
-    if (!rows.length) {
-      box.className = "rcpts none";
-      box.replaceChildren(document.createTextNode("Arraste threads para cá, ou use Responder num cartão"));
+    if (!S.recipients.length) {
+      if (!box.classList.contains("none")) {
+        box.className = "rcpts none";
+        box.replaceChildren(document.createTextNode("Arraste threads para cá, ou use Responder num cartão"));
+      }
       return;
     }
-    var active = document.activeElement;
-    var focused = active && box.contains(active) ? active.dataset.sid : "";
+    var old = Object.create(null);
+    Array.prototype.forEach.call(box.children, function (el) {
+      old[el.dataset.sid] = el;
+    });
     box.className = "rcpts";
-    box.replaceChildren.apply(
+    syncChildren(
       box,
-      rows.map(function (r) {
-        /* Sendo enviada ou já enviada neste envio: não dá mais para tirar, então o X some. */
-        var locked = r.state === "sending" || (S.sending && r.state === "ok");
-        return h(
-          "span",
-          { class: locked ? "rcpt locked" : "rcpt", "data-state": r.state, title: r.state === "unknown" ? r.title + " · envio incerto: confira a thread antes de repetir" : r.title },
-          h("span", { text: r.title }),
-          locked ? null : h("button", { type: "button", "data-act": "rcpt-del", "data-sid": r.id, "aria-label": "Tirar “" + clip(r.title, 40) + "” do envio" }, icon("x", 12)),
-        );
+      S.recipients.map(function (id) {
+        var s = S.byId[id];
+        var title = s ? s.title : id;
+        var state = rcptStateOf(id);
+        /* Sendo enviada ou já enviada neste envio: não dá mais para tirar. */
+        var locked = state === "sending" || (S.sending && state === "ok");
+        var el = old[id] || rcptEl(id);
+        var btn = el.lastChild;
+        setAttr(el, "class", locked ? "rcpt locked" : "rcpt");
+        setAttr(el, "data-state", state);
+        setAttr(el, "title", title + (RCPT_NOTE[state] || ""));
+        setText(el.firstChild, title);
+        setAttr(btn, "aria-disabled", locked ? "true" : null);
+        setAttr(btn, "aria-label", locked ? "“" + clip(title, 40) + "”" + RCPT_NOTE[state] : "Tirar “" + clip(title, 40) + "” do envio");
+        return el;
       }),
     );
-    if (focused) {
-      var again = Array.prototype.filter.call(box.querySelectorAll('[data-act="rcpt-del"]'), function (b) {
-        return b.dataset.sid === focused;
-      })[0];
-      if (again) again.focus();
-    }
   }
 
   function updateSendUi() {
@@ -707,8 +771,15 @@
     updateSendUi();
     renderBoard();
   }
+  /* Devolve false quando não tirou. */
   function removeRecipient(sid) {
-    if (S.sendCancel) S.sendCancel[sid] = true; /* tirada pelo usuário no meio do envio: se ainda não foi, não vai */
+    if (S.sendCancel) {
+      if (S.rcptState[sid] === "sending" || S.rcptState[sid] === "ok") {
+        toast("Essa thread já recebeu ou está recebendo a mensagem: não dá mais para tirar deste envio.");
+        return false;
+      }
+      S.sendCancel[sid] = true; /* tirada pelo usuário no meio do envio: se ainda não foi, não vai */
+    }
     S.recipients = S.recipients.filter(function (id) {
       return id !== sid;
     });
@@ -716,6 +787,7 @@
     renderRecipients();
     updateSendUi();
     renderBoard();
+    return true;
   }
 
   /* ---------- envio ---------- */
@@ -734,6 +806,7 @@
       .catch(function () {
         S.sent = S.sent.concat([m]);
         renderBoard();
+        renderRecipients();
       });
   }
 
@@ -786,6 +859,8 @@
             ok.push(id);
             runAt = req.runAt;
             mark(id, "ok");
+            /* Um envio confirmado depois do incerto encerra a marca, venha ele do compositor ou de um atalho. */
+            if (!fromComposer && S.rcptState[id] === "unknown") delete S.rcptState[id];
             logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: "scheduled", triggerId: Core.triggerIdOf(Core.payloadOf(res)) });
           },
           function (e) {
@@ -820,7 +895,7 @@
         var hard = failures.length - unsure.length;
         var head = "";
         if (failures.length > 1) head = unsure.length ? (hard ? (hard === 1 ? "1 envio falhou e " : hard + " envios falharam e ") : "") + (unsure.length === 1 ? "1 ficou incerto. " : unsure.length + " ficaram incertos. ") : failures.length + " envios falharam. ";
-        toast(head + lead.text, "crit");
+        toast(head + lead.text + (ok.length ? "" : left), "crit"); /* sem envio confirmado, é este aviso que conta quem ficou de fora */
       }
       renderDock();
       renderBoard();
@@ -851,7 +926,7 @@
   function stopSync() {
     clearTimeout(S.sync.timer);
     clearInterval(S.sync.ticker);
-    S.sync = { state: "idle", since: 0, baseline: 0, timer: 0, ticker: 0 };
+    S.sync = { state: "idle", since: 0, baseline: 0, provisional: false, timer: 0, ticker: 0 };
     renderSync();
     renderLive();
   }
@@ -861,11 +936,11 @@
     var ask = "Peça “atualiza o deck” na conversa com o Claude.";
     if (S.example) return toast("Sincronização desligada nos dados de exemplo.");
     if (S.snap.error) return toast("O banco deste painel parou de responder. Recarregue a página antes de sincronizar.", "crit");
-    if (!S.syncTriggerId && S.db && !S.configLoaded) return toast("Ainda lendo a configuração da sincronização. Tente de novo em instantes.");
+    if (!S.syncTriggerId && (S.dbWait || (S.db && !S.configLoaded))) return toast("Ainda lendo a configuração da sincronização. Tente de novo em instantes.");
     if (!S.syncTriggerId) return toast(S.configError ? "Não consegui ler a configuração da sincronização. Recarregue o painel." : "A sincronização ainda não foi ligada a este painel. " + ask, S.configError ? "crit" : null);
     if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
     if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
-    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, timer: 0, ticker: 0 };
+    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server, timer: 0, ticker: 0 };
     renderSync();
     S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
       function () {
@@ -893,7 +968,7 @@
     var snap = Core.parseSnapshot(Core.exampleSnapshot(Date.now()));
     S.example = true;
     S.exampleWhy = why;
-    S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: false, slow: false, error: "" };
+    S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: false, slow: false, error: "", server: false };
     setSessions(snap.sessions);
     renderAll();
   }
@@ -910,13 +985,23 @@
     });
   }
 
-  function applySnapshot(data) {
+  function applySnapshot(data, cached) {
     var snap = Core.parseSnapshot(data);
+    var waiting = S.sync.state !== "idle";
+    if (waiting && S.sync.provisional && !cached) {
+      /* A sincronização foi pedida antes de a leitura do servidor chegar (na tela havia só a cópia em cache, ou
+         nada). Esta leitura é o ponto de partida da espera, não o resultado dela. */
+      S.sync.provisional = false;
+      if (Date.now() - S.sync.since < SYNC_SETTLE) {
+        S.sync.baseline = snap.syncedAt;
+        waiting = false;
+      }
+    }
     /* A sincronização terminou quando o horário do snapshot anda para a frente. Se o anterior já estava adiantado
        em relação a este relógio, basta ele mudar: um horário correto viria "antes" do errado. */
     var prev = S.sync.baseline;
-    var fresh = S.sync.state !== "idle" && snap.syncedAt > 0 && snap.syncedAt !== prev && (snap.syncedAt > prev || prev > S.sync.since);
-    S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: !data, slow: false, error: "" };
+    var fresh = waiting && snap.syncedAt > 0 && snap.syncedAt !== prev && (snap.syncedAt > prev || prev > S.sync.since);
+    S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: !data, slow: false, error: "", server: !cached || S.snap.server };
     setSessions(snap.sessions);
     restoreRecipients();
     if (fresh) {
@@ -937,6 +1022,7 @@
     };
     window.claude.use("db").then(
       function (db) {
+        S.dbWait = false;
         if (!db) {
           settle();
           return useExamples("Não consegui abrir o banco deste painel nesta visualização, então estes são dados de exemplo. Abra o painel no Claude para ver suas threads.");
@@ -947,7 +1033,7 @@
             var cached = !!(snap.metadata && snap.metadata.fromCache);
             if (!snap.exists && cached) return; /* ainda não é definitivo */
             settle();
-            applySnapshot(snap.exists ? snap.data() : null);
+            applySnapshot(snap.exists ? snap.data() : null, cached);
           },
           function (e) {
             settle();
@@ -978,7 +1064,7 @@
             }
             if (stored && !dirty) {
               layoutBase = storedKey;
-              if (storedKey !== JSON.stringify(S.layout)) {
+              if (storedKey !== JSON.stringify(Core.sanitizeLayout(S.layout))) {
                 S.layout = stored;
                 S.layoutGen++; /* invalida um "Desfazer" pendente, que regravaria colunas de antes desta carga */
                 renderBoard();
@@ -1002,6 +1088,7 @@
         }, LAYOUT_WAIT);
         db.doc("deck/config").onSnapshot(
           function (snap) {
+            if (!snap.exists && snap.metadata && snap.metadata.fromCache) return; /* ainda não é definitivo */
             var id = snap.exists ? String((snap.data() || {}).sync_trigger_id || "") : "";
             S.syncTriggerId = /^trig_[A-Za-z0-9]+$/.test(id) ? id : "";
             S.configError = false;
@@ -1058,6 +1145,7 @@
           );
       },
       function () {
+        S.dbWait = false;
         settle();
         useExamples("Não consegui abrir o banco deste painel, então estes são dados de exemplo.");
       },
@@ -1362,10 +1450,21 @@
     $("rcpts").addEventListener("click", function (e) {
       var btn = near(e, '[data-act="rcpt-del"]');
       if (!btn) return;
-      var at = S.recipients.indexOf(btn.dataset.sid);
-      removeRecipient(btn.dataset.sid);
-      var left = $("rcpts").querySelectorAll('[data-act="rcpt-del"]');
-      focusNext(left[Math.min(at, left.length - 1)], e);
+      var ids = S.recipients.slice();
+      var at = ids.indexOf(btn.dataset.sid);
+      if (!removeRecipient(btn.dataset.sid)) return;
+      /* O foco vai para o vizinho que ainda dá para tirar: o seguinte e, sem ele, o anterior mais próximo. */
+      var open = Object.create(null);
+      Array.prototype.forEach.call($("rcpts").querySelectorAll('[data-act="rcpt-del"]:not([aria-disabled])'), function (b) {
+        open[b.dataset.sid] = b;
+      });
+      var next = ids
+        .slice(at + 1)
+        .concat(ids.slice(0, at).reverse())
+        .filter(function (id) {
+          return open[id];
+        })[0];
+      focusNext(next ? open[next] : null, e);
     });
 
     var ta = $("draft");

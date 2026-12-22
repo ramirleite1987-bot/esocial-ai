@@ -478,3 +478,22 @@ test("dia de 25 horas e dia de 23 horas (mudança de horário) não confundem �
   assert.equal(ny.doisDias23h, "há 2 d");
   assert.equal(ny.ontem25h, "ontem");
 });
+
+test("arranjo: o resultado de cada operação já está na forma em que é salvo", () => {
+  const same = (l, what) => assert.equal(JSON.stringify(l), JSON.stringify(C.sanitizeLayout(l)), what);
+  let l = C.defaultLayout();
+  same(l, "padrão");
+  l = C.addColumn(l, { type: "bucket", arg: "failed" });
+  same(l, "coluna de status");
+  l = C.addColumn(l, { type: "search", arg: "  Órbita  " });
+  same(l, "busca salva");
+  assert.deepEqual(Object.keys(l.columns[l.columns.length - 1]), ["id", "type", "arg"]);
+  l = C.pin(l, "session_teste01xyz", null);
+  same(l, "fixar");
+  l = C.addSnippet(l, "Um atalho.");
+  same(l, "atalho");
+  l = C.moveColumnBy(l, l.columns[0].id, 1);
+  same(l, "mover");
+  l = C.removeColumn(l, l.columns[0].id);
+  same(l, "remover");
+});
