@@ -1,5 +1,5 @@
 /* Testes de integração rápidos: a página real no Chromium, com o runtime do Claude simulado.
-   Rodar: node --test tests/deck-ui.test.js   (precisa do pacote playwright) */
+   Rodar: npm run test:ui   (precisa do pacote playwright e do Chromium: npx playwright install chromium) */
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -51,8 +51,10 @@ function runtime(seed) {
   const emit = (p) => {
     (docL[p] || []).forEach((fn) => fn(docSnap(p)));
     const c = p.split("/").slice(0, -1).join("/");
-    (colL[c] || []).forEach((fn) => fn(colSnap(c)));
+    (colL[c] || []).forEach((fn) => fn());
   };
+  const delay = seed.delay || {};
+  const broken = seed.errors || [];
   const db = {
     doc(p) {
       return {
@@ -66,46 +68,74 @@ function runtime(seed) {
         },
         delete: async () => {
           delete store[p];
+          window.__writes.push("del:" + p);
           emit(p);
         },
-        onSnapshot(next) {
+        onSnapshot(next, err) {
+          if (broken.includes(p)) {
+            setTimeout(() => err && err({ code: "unavailable" }), 0);
+            return () => {};
+          }
           (docL[p] = docL[p] || []).push(next);
-          setTimeout(() => next(docSnap(p)), 0);
+          setTimeout(() => next(docSnap(p)), delay[p] || 0);
           return () => {};
         },
       };
     },
     collection(c) {
-      const q = {
-        path: c,
-        where: () => q,
-        orderBy: () => q,
-        limit: () => q,
-        doc: (id) => db.doc(c + "/" + id),
-        add: async (d) => {
-          const p = c + "/auto" + ++n;
-          store[p] = clone(d);
-          emit(p);
-          return db.doc(p);
-        },
-        onSnapshot(next) {
-          (colL[c] = colL[c] || []).push(next);
-          setTimeout(() => next(colSnap(c)), 0);
-          return () => {};
-        },
+      /* orderBy e limit valem de verdade, como no banco: a janela lida depende da ordem pedida. */
+      const make = (order, lim) => {
+        const read = () => {
+          const snap = colSnap(c);
+          let docs = snap.docs;
+          if (order) {
+            const sign = order.dir === "desc" ? -1 : 1;
+            docs = docs.slice().sort((a, b) => {
+              const x = (a.data() || {})[order.field];
+              const y = (b.data() || {})[order.field];
+              return (x < y ? -1 : x > y ? 1 : 0) * sign;
+            });
+          }
+          if (lim) docs = docs.slice(0, lim);
+          return { ...snap, docs, size: docs.length, empty: !docs.length };
+        };
+        const q = {
+          path: c,
+          where: () => q,
+          orderBy: (field, dir) => make({ field, dir: dir || "asc" }, lim),
+          limit: (k) => make(order, k),
+          doc: (id) => db.doc(c + "/" + id),
+          add: async (d) => {
+            const p = c + "/auto" + ++n;
+            store[p] = clone(d);
+            window.__writes.push(p);
+            emit(p);
+            return db.doc(p);
+          },
+          onSnapshot(next) {
+            const fn = () => next(read());
+            (colL[c] = colL[c] || []).push(fn);
+            setTimeout(fn, 0);
+            return () => {
+              colL[c] = colL[c].filter((x) => x !== fn);
+            };
+          },
+        };
+        return q;
       };
-      return q;
+      return make(null, 0);
     },
   };
   const mcp = {
     listTools: async () => ({ servers: [{ server: "Claude Code Remote", authStatus: "connected", tools: seed.tools.map((name) => ({ name, description: "" })) }] }),
     callTool: async (server, tool, input) => {
       window.__calls.push({ server, tool, input });
-      if (window.__failNext) {
-        const e = window.__failNext;
-        window.__failNext = null;
-        throw e;
-      }
+      if (window.__delay) await new Promise((r) => setTimeout(r, window.__delay));
+      /* __failNext: um erro para a próxima chamada, ou uma fila (null na fila = essa chamada funciona). */
+      let fail = window.__failNext;
+      if (Array.isArray(fail)) fail = fail.shift() || null;
+      else window.__failNext = null;
+      if (fail) throw fail;
       const payload = { trigger: { id: "trig_teste" + window.__calls.length } };
       return { content: [{ type: "text", text: JSON.stringify(payload) }], payload };
     },
@@ -117,7 +147,17 @@ function runtime(seed) {
     store[p] = clone(d);
     emit(p);
   };
-  window.claude = { use: async (name) => (name === "db" ? db : name === "mcp" && seed.mcp ? mcp : null) };
+  /* Capacidade desktop: "available" e "installed" são a página fora do app; "inside" é a janela do app. */
+  window.__desktop = [];
+  let installState = seed.desktop === "installed" ? "installed" : "available";
+  const install = {
+    state: async () => installState,
+    request: async () => (window.__desktop.push("request"), (installState = "installed")),
+    open: async () => (window.__desktop.push("open"), "opened"),
+  };
+  const dock = { setIcon: async (url) => void window.__desktop.push("icon:" + String(url).slice(0, 22)) };
+  const desktop = !seed.desktop ? null : seed.desktop === "inside" ? { install, window: {}, app: { dock } } : { install };
+  window.claude = { use: async (name) => (name === "db" ? db : name === "mcp" && seed.mcp ? mcp : name === "desktop" ? desktop : null) };
 }
 
 let browser;
@@ -125,18 +165,20 @@ test.before(async () => {
   browser = await chromium.launch();
 });
 test.after(async () => {
-  await browser.close();
+  if (browser) await browser.close();
 });
 
 async function open(opts = {}) {
   const ctx = await browser.newContext({ viewport: opts.viewport || { width: 1440, height: 900 }, colorScheme: opts.scheme || "dark", deviceScaleFactor: 1 });
+  /* As fontes vêm da rede: sem elas a página usa as de reserva, e o teste não depende de conexão. */
+  await ctx.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.abort());
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   if (opts.runtime !== false) {
     const store = { "deck/snapshot": snapshot(), "deck/config": { sync_trigger_id: "trig_sync01" }, ...(opts.store || {}) };
     Object.keys(store).forEach((k) => store[k] === null && delete store[k]);
-    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"] });
+    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, desktop: opts.desktop });
   }
   await page.goto(PAGE);
   await page.waitForSelector(opts.runtime === false ? ".notice:not([hidden])" : ".card", { timeout: 8000 });
@@ -296,10 +338,16 @@ test("sincronizar: dispara a tarefa e volta ao normal quando chega snapshot novo
   await page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
   assert.deepEqual((await page.evaluate(() => window.__calls))[0], { server: "Claude Code Remote", tool: "fire_trigger", input: { trigger_id: "trig_sync01" } });
   assert.equal(await page.locator("#btn-sync").isDisabled(), true);
+  /* Uma regravação com o mesmo synced_at não encerra a espera. */
+  const same = await page.evaluate(() => window.__store["deck/snapshot"].synced_at);
+  await page.evaluate((s) => window.__setDoc("deck/snapshot", s), { ...snapshot(), synced_at: same, sessions: snapshot().sessions.slice(0, 3) });
+  await page.waitForFunction(() => document.querySelectorAll(".card").length === 3);
+  assert.match(await page.locator("#btn-sync").textContent(), /Sincronizando/, "snapshot com o mesmo horário não encerra a sincronização");
   await page.evaluate((s) => window.__setDoc("deck/snapshot", s), { ...snapshot(), synced_at: new Date().toISOString(), sessions: snapshot().sessions.slice(0, 2) });
   await page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
   assert.equal(await page.locator(".card").count(), 2);
   assert.match(await page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
+  assert.equal((await page.evaluate(() => window.__calls)).length, 1, "a tarefa é disparada uma vez só");
   await close();
 });
 
@@ -328,7 +376,8 @@ test("estados degradados: sem conector, sem ferramenta, sem snapshot e sem taref
   await page.waitForSelector(".notice:not([hidden])");
   assert.match(await page.locator("#notice").textContent(), /Ainda não há snapshot/);
   assert.equal(await page.locator(".card").count(), 0);
-  assert.equal(await page.evaluate(() => window.__writes.length), 0, "nada é gravado só por abrir a página");
+  await page.waitForTimeout(900); /* passa do atraso de 500 ms do salvamento do arranjo */
+  assert.deepEqual(await page.evaluate(() => window.__writes), [], "nada é gravado só por abrir a página");
   await ctx.close();
 });
 
@@ -354,6 +403,210 @@ test("celular e tema claro: sem rolagem lateral no corpo, colunas roláveis", as
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "celular-claro.png") });
   assert.deepEqual(errors, []);
   await close();
+});
+
+test("envio em andamento: destinatário tirado não recebe e o texto digitado enquanto isso fica", async () => {
+  const { page, errors, close } = await open();
+  await page.locator('.col[data-col="needs"] [data-act="pick"]').click();
+  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
+  await page.fill("#draft", "Primeira.");
+  await page.evaluate(() => (window.__delay = 500));
+  await page.click("#btn-send");
+  await page.waitForFunction(() => window.__calls.length === 1);
+  await page.locator('.rcpt [data-act="rcpt-del"]').nth(1).click();
+  await page.fill("#draft", "Segunda, ainda não enviada.");
+  await page.waitForFunction(() => document.getElementById("btn-send").textContent !== "Enviando…");
+  const calls = await page.evaluate(() => window.__calls);
+  assert.equal(calls.length, 1, "a thread tirada da lista não recebe a mensagem");
+  assert.equal(calls[0].input.persistent_session_id, "session_teste01xyz");
+  assert.equal(calls[0].input.prompt, "Primeira.");
+  assert.equal(await page.inputValue("#draft"), "Segunda, ainda não enviada.");
+  assert.equal(await page.locator(".rcpt").count(), 0);
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("falha definitiva e envio incerto: o aviso destaca o incerto e cada destinatário fica marcado", async () => {
+  const { page, close } = await open();
+  await page.locator('.col[data-col="needs"] [data-act="pick"]').click();
+  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
+  await page.fill("#draft", "Resumo, por favor.");
+  await page.evaluate(() => (window.__failNext = [{ code: "tool_error", message: "session is not reachable" }, { code: "upstream_error", message: "timeout" }]));
+  await page.click("#btn-send");
+  await page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /1 envio falhou e 1 ficou incerto\. .*Pode ter funcionado: confira antes de repetir/);
+  assert.deepEqual(await page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.state)), ["fail", "unknown"]);
+  assert.match(await page.locator(".rcpt").nth(1).getAttribute("title"), /envio incerto/);
+  const status = await page.evaluate(() => Object.keys(window.__store).filter((k) => k.startsWith("sent/")).map((k) => window.__store[k].status));
+  assert.deepEqual(status, ["failed", "unknown"], "falha não é registrada como agendada");
+  assert.match(await page.locator('.col[data-col="needs"] .sent').textContent(), /Você · não enviada às/);
+  assert.match(await page.locator('.col[data-col="review"] .sent').first().textContent(), /Você · envio incerto às/);
+  assert.equal(await page.inputValue("#draft"), "Resumo, por favor.");
+  /* Ctrl+Enter segurado (repetição de tecla) não dispara outro envio. */
+  await page.locator("#draft").evaluate((el) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, repeat: true, bubbles: true, cancelable: true })));
+  await page.waitForTimeout(150);
+  assert.equal((await page.evaluate(() => window.__calls)).length, 2, "tecla segurada não reenvia");
+  await close();
+});
+
+test("registro de envios cheio: o envio novo continua aparecendo no cartão", async () => {
+  const store = {};
+  for (let i = 0; i < 320; i++) store["sent/h" + String(i).padStart(3, "0")] = { sid: "session_teste03xyz", text: "antiga " + i, at: iso(13 * 60 + i), run_at: iso(13 * 60 + i), status: "scheduled" };
+  const { page, errors, close } = await open({ store });
+  await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+  await page.keyboard.type("Pode seguir.");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForSelector('.col[data-col="needs"] .sent');
+  assert.match(await page.locator('.col[data-col="needs"] .sent').textContent(), /Você · agendada para \d\d:\d\dPode seguir\./);
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("arranjo salvo que chega atrasado vence a mudança feita antes dele", async () => {
+  const layout = { v: 1, columns: [{ id: "all", type: "all" }, { id: "needs", type: "needs" }], pins: [], snippets: ["Só este."] };
+  const { page, close } = await open({ store: { "deck/layout": layout }, delay: { "deck/layout": 700 } });
+  assert.equal((await colOrder(page)).length, 5, "antes de o arranjo chegar, vale o padrão");
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForFunction(() => document.querySelectorAll(".col").length === 2);
+  assert.match(await page.locator(".toast").last().textContent(), /arranjo salvo acabou de carregar/);
+  await page.waitForTimeout(900);
+  assert.deepEqual(await page.evaluate(() => window.__writes), [], "o arranjo salvo não é sobrescrito");
+  assert.deepEqual(await page.evaluate(() => window.__store["deck/layout"]), layout);
+  /* Depois de carregado, a mudança vale e é salva. */
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForFunction(() => (window.__store["deck/layout"].pins || []).join() === "session_teste01xyz");
+  await close();
+});
+
+test("erro ao ler o arranjo: a mudança avisa que vale só nesta visita e nada é gravado", async () => {
+  const { page, close } = await open({ errors: ["deck/layout"] });
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /vale só nesta visita/);
+  await page.waitForTimeout(900);
+  assert.deepEqual(await page.evaluate(() => window.__writes), []);
+  await close();
+});
+
+test("sincronizar com erro do conector: o botão volta ao normal e o erro aparece", async () => {
+  const { page, close } = await open();
+  await page.evaluate(() => (window.__failNext = { code: "needs_reauth", message: "" }));
+  await page.click("#btn-sync");
+  await page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /pediu login de novo/);
+  assert.equal(await page.locator("#btn-sync").textContent(), "Sincronizar");
+  assert.equal(await page.locator("#btn-sync").isDisabled(), false);
+  assert.equal((await page.evaluate(() => window.__calls)).length, 1, "não tenta de novo sozinho");
+  await close();
+});
+
+test("arrasto que não terminou não vaza: arrasto de fora é ignorado e o próximo começa limpo", async () => {
+  const { page, close } = await open();
+  /* Começa a arrastar um atalho e redesenha tudo no meio (como faz um snapshot novo): o nó de origem some. */
+  await page.locator(".snip").first().evaluate((el) => el.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() })));
+  assert.equal(await page.evaluate(() => document.body.classList.contains("drag-snippet")), true);
+  await page.evaluate((s) => window.__setDoc("deck/snapshot", s), snapshot());
+  /* Um arrasto de fora (link, texto, arquivo) não carrega a marca do deck: não é aceito nem solta nada. */
+  const foreign = await page.locator('.col[data-col="needs"] .card').evaluate((card) => {
+    const dt = new DataTransfer();
+    dt.setData("text/uri-list", "https://example.com/");
+    const over = new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt });
+    card.dispatchEvent(over);
+    const marked = card.classList.contains("drop-snip");
+    const drop = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt });
+    card.dispatchEvent(drop);
+    return { accepted: over.defaultPrevented || drop.defaultPrevented, marked };
+  });
+  assert.deepEqual(foreign, { accepted: false, marked: false });
+  assert.equal(await page.locator(".toast").count(), 0, "nenhum envio rápido foi armado");
+  /* Um arrasto novo que não é do deck limpa a sobra. */
+  await page.locator("#link-new").evaluate((el) => el.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() })));
+  assert.equal(await page.evaluate(() => /drag-/.test(document.body.className)), false);
+  await page.waitForTimeout(5600);
+  assert.equal((await page.evaluate(() => window.__calls)).length, 0);
+  await close();
+});
+
+test("soltar um cartão fixado nele mesmo não muda a ordem", async () => {
+  const pins = ["session_teste01xyz", "session_teste02xyz", "session_teste03xyz"];
+  const { page, close } = await open({ store: { "deck/layout": { v: 1, columns: [{ id: "pinned", type: "pinned" }], pins, snippets: [] } } });
+  await page.waitForFunction(() => document.querySelectorAll('.col[data-col="pinned"] .card').length === 3);
+  const before = await cardsIn(page, "pinned");
+  await page.locator('.col[data-col="pinned"] .card').first().evaluate((card) => {
+    const dt = new DataTransfer();
+    card.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    card.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    card.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await page.waitForTimeout(800);
+  assert.deepEqual(await cardsIn(page, "pinned"), before);
+  assert.deepEqual(await page.evaluate(() => window.__writes), []);
+  await close();
+});
+
+test("thread com erro entra em Pedem você e na contagem; snapshot velho avisa", async () => {
+  const snap = { ...snapshot(), synced_at: iso(200) };
+  snap.sessions = snap.sessions.concat([row(6, "Turno falhou", "FAILED", "IDLE", 5, { post_turn_summary: { recent_action: "O turno parou com erro." } })]);
+  const { page, close } = await open({ store: { "deck/snapshot": snap } });
+  assert.deepEqual((await cardsIn(page, "needs")).sort(), ["Thread travada", "Turno falhou"]);
+  assert.match(await page.locator("#live-text").textContent(), /2 pedem você · 1 com erro/);
+  assert.match(await page.locator("#notice").textContent(), /mais de 3 horas/);
+  await close();
+});
+
+test("atalhos, destinatários e colunas: guardar, apagar, tirar e remover", async () => {
+  const twelve = Array.from({ length: 12 }, (_, i) => "Atalho " + (i + 1));
+  const { page, close } = await open({ store: { "deck/layout": { v: 1, columns: [{ id: "needs", type: "needs" }, { id: "review", type: "bucket", arg: "review" }], pins: [], snippets: twelve.slice(0, 11) } } });
+  await page.waitForFunction(() => document.querySelectorAll(".snip").length === 11);
+  await page.fill("#draft", "Atalho novo");
+  await page.click("#btn-save-snip");
+  await page.waitForFunction(() => document.querySelectorAll(".snip").length === 12);
+  await page.fill("#draft", "Mais um");
+  await page.click("#btn-save-snip");
+  await page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /Limite de 12 atalhos/);
+  await page.locator('.snip[data-snip="Atalho novo"] [data-act="snip-del"]').click();
+  assert.equal(await page.locator(".snip").count(), 11);
+  await page.locator('.col[data-col="needs"] [data-act="pick"]').click();
+  assert.equal(await page.locator(".rcpt").count(), 1);
+  await page.locator('.rcpt [data-act="rcpt-del"]').click();
+  assert.equal(await page.locator(".rcpt").count(), 0);
+  await page.locator('.col[data-col="review"] .col-head .icon-btn').click();
+  await page.getByRole("menuitem", { name: /Remover coluna/ }).click();
+  assert.deepEqual(await colOrder(page), ["needs"]);
+  await page.waitForFunction(() => (window.__store["deck/layout"].columns || []).length === 1 && window.__store["deck/layout"].snippets.length === 11);
+  await close();
+});
+
+test("instalar como app: o botão acompanha o estado e some dentro da janela do app", async () => {
+  const none = await open();
+  assert.equal(await none.page.locator("#btn-install").isHidden(), true, "sem a capacidade desktop o botão não aparece");
+  await none.close();
+
+  const avail = await open({ desktop: "available" });
+  const btn = avail.page.locator("#btn-install");
+  await avail.page.waitForFunction(() => !document.getElementById("btn-install").hidden);
+  assert.equal(await btn.textContent(), "Instalar como app");
+  await btn.click();
+  await avail.page.waitForFunction(() => document.getElementById("btn-install").textContent === "Abrir app");
+  await btn.click();
+  await avail.page.waitForFunction(() => window.__desktop.length === 2);
+  assert.deepEqual(await avail.page.evaluate(() => window.__desktop), ["request", "open"]);
+  assert.equal(await btn.isHidden(), false);
+  assert.deepEqual(avail.errors, []);
+  await avail.close();
+
+  const installed = await open({ desktop: "installed" });
+  await installed.page.waitForFunction(() => !document.getElementById("btn-install").hidden);
+  assert.equal(await installed.page.locator("#btn-install").textContent(), "Abrir app");
+  await installed.close();
+
+  const inside = await open({ desktop: "inside" });
+  await inside.page.waitForFunction(() => window.__desktop.length === 1);
+  assert.match((await inside.page.evaluate(() => window.__desktop))[0], /^icon:data:image\/png;base64/);
+  assert.equal(await inside.page.locator("#btn-install").isHidden(), true);
+  assert.deepEqual(inside.errors, []);
+  await inside.close();
 });
 
 test("capturas para revisão visual", { skip: !SHOTS }, async () => {

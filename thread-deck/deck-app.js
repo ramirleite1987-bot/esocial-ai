@@ -197,6 +197,10 @@
     renderBoard();
     renderSnips();
     saveLayoutSoon();
+    if (S.db && S.layoutBroken && !S.layoutWarned) {
+      S.layoutWarned = true;
+      toast("Não consegui ler o arranjo salvo, então esta mudança vale só nesta visita.", "crit");
+    }
   }
 
   var saveTimer = 0;
@@ -262,6 +266,7 @@
     if (S.snap.syncedAt) {
       parts.push(c.working + " trabalhando");
       parts.push(c.needs + (c.needs === 1 ? " pede você" : " pedem você"));
+      if (c.failed) parts.push(c.failed + " com erro");
     }
     parts.push(S.sync.state === "idle" ? f.label : "sincronizando…");
     live.dataset.level = f.level;
@@ -582,7 +587,7 @@
       S.recipients.map(function (id) {
         var s = S.byId[id];
         var title = s ? s.title : id;
-        return h("span", { class: "rcpt", "data-state": S.rcptState[id] || null, title: title }, h("span", { text: title }), h("button", { type: "button", "data-act": "rcpt-del", "data-sid": id, "aria-label": "Tirar “" + clip(title, 40) + "” do envio" }, icon("x", 12)));
+        return h("span", { class: "rcpt", "data-state": S.rcptState[id] || null, title: S.rcptState[id] === "unknown" ? title + " · envio incerto: confira a thread antes de repetir" : title }, h("span", { text: title }), h("button", { type: "button", "data-act": "rcpt-del", "data-sid": id, "aria-label": "Tirar “" + clip(title, 40) + "” do envio" }, icon("x", 12)));
       }),
     );
   }
@@ -681,9 +686,11 @@
     updateSendUi();
     var ok = [];
     var failures = [];
+    var skipped = 0;
     var runAt = 0;
     var chain = ids.reduce(function (p, id) {
       return p.then(function () {
+        if (fromComposer && S.recipients.indexOf(id) === -1) return void skipped++; /* tirado da lista durante o envio */
         var s = S.byId[id];
         var req;
         try {
@@ -703,7 +710,7 @@
           function (e) {
             var info = Core.errorInfo(e);
             failures.push(info);
-            S.rcptState[id] = "fail";
+            S.rcptState[id] = info.ambiguous ? "unknown" : "fail";
             logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: info.ambiguous ? "unknown" : "failed", error: info.text });
           },
         );
@@ -717,11 +724,21 @@
         });
         if (!failures.length) {
           S.rcptState = {};
-          setDraft("", false);
+          if (S.draft === text) setDraft("", false); /* o que foi digitado durante o envio fica */
         }
       }
       if (ok.length) toast((ok.length === 1 ? "Mensagem agendada" : "Mensagem agendada em " + ok.length + " threads") + " · entra às " + Core.clock(runAt) + ".");
-      if (failures.length) toast((failures.length > 1 ? failures.length + " envios falharam. " : "") + failures[0].text, "crit");
+      if (skipped && !ok.length && !failures.length) toast("Nada enviado: os destinatários saíram da lista.");
+      if (failures.length) {
+        var unsure = failures.filter(function (f) {
+          return f.ambiguous;
+        });
+        var lead = unsure[0] || failures[0];
+        var hard = failures.length - unsure.length;
+        var head = "";
+        if (failures.length > 1) head = unsure.length ? (hard ? (hard === 1 ? "1 envio falhou e " : hard + " envios falharam e ") : "") + (unsure.length === 1 ? "1 ficou incerto. " : unsure.length + " ficaram incertos. ") : failures.length + " envios falharam. ";
+        toast(head + lead.text, "crit");
+      }
       renderDock();
       renderBoard();
       return !failures.length;
@@ -760,10 +777,10 @@
     if (S.sync.state !== "idle") return;
     var ask = "Peça “atualiza o deck” na conversa com o Claude.";
     if (S.example) return toast("Sincronização desligada nos dados de exemplo.");
-    if (!S.syncTriggerId) return toast("A sincronização ainda não foi ligada a este painel. " + ask);
+    if (!S.syncTriggerId) return toast(S.configError ? "Não consegui ler a configuração da sincronização. Recarregue o painel." : "A sincronização ainda não foi ligada a este painel. " + ask, S.configError ? "crit" : null);
     if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
     if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
-    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, timer: 0, ticker: 0 };
+    S.sync = { state: "firing", since: Date.now(), baseline: Math.min(S.snap.syncedAt, Date.now()), timer: 0, ticker: 0 };
     renderSync();
     S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
       function () {
@@ -843,6 +860,12 @@
             var md = snap.metadata || {};
             if (md.hasPendingWrites) return;
             var dirty = S.layoutRev !== S.layoutSaved;
+            if (snap.exists && dirty && !S.layoutReady && !md.fromCache) {
+              /* Havia um arranjo salvo que ainda não tinha chegado: ele vale, a mudança precoce não. */
+              S.layoutSaved = S.layoutRev;
+              dirty = false;
+              toast("Seu arranjo salvo acabou de carregar. A mudança feita antes disso não foi mantida.");
+            }
             if (snap.exists && !dirty) {
               var next = Core.sanitizeLayout(snap.data());
               if (JSON.stringify(next) !== JSON.stringify(S.layout)) {
@@ -856,39 +879,58 @@
               if (dirty) saveLayoutSoon();
             }
           },
-          function () {},
+          function () {
+            S.layoutBroken = true;
+          },
         );
         db.doc("deck/config").onSnapshot(
           function (snap) {
             var id = snap.exists ? String((snap.data() || {}).sync_trigger_id || "") : "";
             S.syncTriggerId = /^trig_[A-Za-z0-9]+$/.test(id) ? id : "";
+            S.configError = false;
           },
-          function () {},
+          function () {
+            S.configError = true;
+          },
         );
-        var pruned = false;
         db.collection("sent")
-          .orderBy("at", "asc")
+          .orderBy("at", "desc")
           .limit(300)
           .onSnapshot(
             function (qs) {
               var now = Date.now();
-              var old = [];
               S.sent = [];
               qs.docs.forEach(function (d) {
                 var v = d.data() || {};
                 var at = Date.parse(v.at) || 0;
-                if (now - at > SENT_KEEP_MS) old.push(d.id);
-                else if (Core.isSessionId(v.sid)) S.sent.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
+                if (now - at <= SENT_KEEP_MS && Core.isSessionId(v.sid)) S.sent.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
               });
-              if (!pruned && !(qs.metadata && qs.metadata.fromCache)) {
-                pruned = true;
-                old.slice(0, 25).reduce(function (p, id) {
-                  return p.then(function () {
-                    return db.doc("sent/" + id).delete();
-                  });
-                }, Promise.resolve()).catch(function () {});
-              }
               if (S.snap.loaded) renderBoard();
+            },
+            function () {},
+          );
+        /* Limpeza: uma leitura só, dos mais antigos, apagando até 25 que passaram do prazo. */
+        var pruned = false;
+        var stopPrune = db
+          .collection("sent")
+          .orderBy("at", "asc")
+          .limit(25)
+          .onSnapshot(
+            function (qs) {
+              if (pruned || (qs.metadata && qs.metadata.fromCache)) return;
+              pruned = true;
+              if (typeof stopPrune === "function") stopPrune();
+              var now = Date.now();
+              qs.docs
+                .filter(function (d) {
+                  return now - (Date.parse((d.data() || {}).at) || 0) > SENT_KEEP_MS;
+                })
+                .reduce(function (p, d) {
+                  return p.then(function () {
+                    return db.doc("sent/" + d.id).delete();
+                  });
+                }, Promise.resolve())
+                .catch(function () {});
             },
             function () {},
           );
@@ -985,6 +1027,14 @@
   /* ---------- arrastar e soltar ---------- */
 
   var drag = null;
+  var DRAG_TYPE = "application/x-deck";
+  /* Só vale o arrasto que começou aqui: link, texto ou arquivo vindo de fora não é aceito. */
+  function ours(e) {
+    if (!drag) return false;
+    if (!drag.typed) return true;
+    var types = e.dataTransfer && e.dataTransfer.types;
+    return !!types && Array.prototype.indexOf.call(types, DRAG_TYPE) !== -1;
+  }
   function clearMarks() {
     document.querySelectorAll(".drop-before, .drop-after, .drop-ok, .drop-snip").forEach(function (el) {
       el.classList.remove("drop-before", "drop-after", "drop-ok", "drop-snip");
@@ -1022,6 +1072,7 @@
       var card = near(e, ".card");
       var snip = near(e, ".snip");
       var head = near(e, ".col-head");
+      if (drag) endDrag(); /* sobra de um arrasto que não terminou */
       if (card) {
         kind = "thread";
         value = card.dataset.sid;
@@ -1035,21 +1086,25 @@
         value = head.parentNode.dataset.col;
         el = head.parentNode;
       } else return;
-      drag = { kind: kind, value: value };
+      drag = { kind: kind, value: value, typed: false };
       try {
         e.dataTransfer.effectAllowed = kind === "column" ? "move" : "copy";
         e.dataTransfer.setData("text/plain", kind === "thread" ? Core.sessionUrl(value) || value : kind === "snippet" ? value : "");
+        e.dataTransfer.setData(DRAG_TYPE, kind);
+        drag.typed = true;
       } catch (_) {
         /* alguns navegadores recusam; o arrasto segue pelo estado interno */
       }
       closePop(false);
       el.classList.add("dragging");
       document.body.classList.add("drag-" + kind);
+      /* O quadro pode ser redesenhado no meio do arrasto e soltar este nó: o fim é ouvido nele também. */
+      el.addEventListener("dragend", endDrag, { once: true });
     });
     document.addEventListener("dragend", endDrag);
 
     board.addEventListener("dragover", function (e) {
-      if (!drag) return;
+      if (!ours(e)) return;
       clearMarks();
       if (drag.kind === "column") {
         e.preventDefault();
@@ -1076,7 +1131,7 @@
       }
     });
     board.addEventListener("drop", function (e) {
-      if (!drag) return;
+      if (!ours(e)) return;
       var d = drag;
       if (d.kind === "column") {
         e.preventDefault();
@@ -1089,7 +1144,10 @@
         if (!col || col.dataset.type !== "pinned") return;
         e.preventDefault();
         endDrag();
-        setLayout(Core.pin(S.layout, d.value, over && over.dataset.sid !== d.value ? over.dataset.sid : null));
+        if (over && over.dataset.sid === d.value) return; /* solto nele mesmo: nada muda */
+        var pinned = Core.pin(S.layout, d.value, over ? over.dataset.sid : null);
+        if (pinned === S.layout && S.layout.pins.indexOf(d.value) === -1) toast("Limite de " + Core.MAX_PINS + " threads fixadas. Desafixe alguma primeiro.", "crit");
+        else setLayout(pinned);
       } else if (d.kind === "snippet") {
         var card = near(e, ".card");
         if (!card) return;
@@ -1100,7 +1158,7 @@
     });
 
     dock.addEventListener("dragover", function (e) {
-      if (!drag || drag.kind === "column") return;
+      if (!ours(e) || drag.kind === "column") return;
       e.preventDefault();
       dock.classList.add("drop-ok");
     });
@@ -1108,7 +1166,7 @@
       if (!dock.contains(e.relatedTarget)) dock.classList.remove("drop-ok");
     });
     dock.addEventListener("drop", function (e) {
-      if (!drag || drag.kind === "column") return;
+      if (!ours(e) || drag.kind === "column") return;
       e.preventDefault();
       var d = drag;
       endDrag();
@@ -1132,7 +1190,10 @@
         if (S.recipients.indexOf(sid) === -1) addRecipient(sid, false);
         else removeRecipient(sid);
       } else if (btn.dataset.act === "pin") {
-        setLayout(S.layout.pins.indexOf(sid) === -1 ? Core.pin(S.layout, sid, null) : Core.unpin(S.layout, sid));
+        var isPinned = S.layout.pins.indexOf(sid) !== -1;
+        var nextPins = isPinned ? Core.unpin(S.layout, sid) : Core.pin(S.layout, sid, null);
+        if (!isPinned && nextPins === S.layout) toast("Limite de " + Core.MAX_PINS + " threads fixadas. Desafixe alguma primeiro.", "crit");
+        else setLayout(nextPins);
       }
     });
 
@@ -1149,7 +1210,7 @@
           setLayout(next);
           updateSendUi();
           toast("Atalho guardado.");
-        }
+        } else if (S.layout.snippets.length >= Core.MAX_SNIPPETS) toast("Limite de " + Core.MAX_SNIPPETS + " atalhos. Apague um para guardar outro.", "crit");
       }
     };
     $("snips").addEventListener("click", snipAct);
@@ -1177,6 +1238,7 @@
     ta.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
+        if (e.repeat) return; /* tecla segurada não reenvia */
         submit();
       }
     });

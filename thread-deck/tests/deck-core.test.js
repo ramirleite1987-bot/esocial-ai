@@ -1,4 +1,4 @@
-/* Testes unitários da lógica do Deck de threads. Rodar: node --test tests/ */
+/* Testes unitários da lógica do Deck de threads. Rodar: npm test   (ou node --test tests/deck-core.test.js) */
 process.env.TZ = "UTC";
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -329,4 +329,91 @@ test("origens reais das sessões ganham rótulo legível", () => {
   assert.equal(label("web_claude_ai"), "Web");
   assert.equal(label("algo_novo"), "algo novo");
   assert.equal(label(undefined), "origem desconhecida");
+});
+
+test("needsYou: erro e travada pedem você; rodando e arquivada não", () => {
+  const failed = S({ status_bucket: "SESSION_STATUS_BUCKET_FAILED" });
+  const runningAsked = S({ session_status: "SESSION_STATUS_RUNNING", status_bucket: "SESSION_STATUS_BUCKET_WORKING", post_turn_summary: { needs_action: "pergunta do turno anterior" } });
+  const archivedBlocked = S({ session_status: "SESSION_STATUS_ARCHIVED", status_bucket: "SESSION_STATUS_BUCKET_BLOCKED" });
+  const idleAsked = S({ post_turn_summary: { needs_action: "Posso seguir?" } });
+  assert.equal(C.needsYou(failed), true, "turno com erro precisa de você");
+  assert.equal(C.needsYou(runningAsked), false, "pergunta antiga não vale com a thread trabalhando");
+  assert.equal(C.needsYou(archivedBlocked), false, "arquivada não recebe mensagem, então não pede");
+  assert.equal(C.needsYou(idleAsked), true);
+  assert.equal(C.counts([failed, runningAsked, archivedBlocked, idleAsked]).needs, 2);
+  assert.equal(C.counts([failed]).failed, 1);
+});
+
+test("toda thread, arquivada ou não, aparece em alguma coluna do deck padrão", () => {
+  const layout = C.defaultLayout();
+  ["WORKING", "BLOCKED", "REVIEW_READY", "COMPLETED", "FAILED", "NOVO_ESTADO"].forEach((b) => {
+    ["IDLE", "ARCHIVED"].forEach((st) => {
+      const s = S({ status_bucket: "SESSION_STATUS_BUCKET_" + b, session_status: "SESSION_STATUS_" + st });
+      const hit = layout.columns.filter((col) => C.matchColumn(col, s, layout.pins));
+      assert.ok(hit.length >= 1, b + "/" + st + " não entra em nenhuma coluna padrão");
+      if (st === "ARCHIVED") assert.equal(s.bucket, "done", "arquivada conta como concluída");
+    });
+  });
+});
+
+test("nome da tarefa: uma linha, até 80 unidades, sem partir emoji", () => {
+  const name = (title) => C.buildSendRequest(S({ title }), "oi", NOW).input.name;
+  const cut = name("x".repeat(72) + "😀 resto");
+  assert.equal(cut.length, 79, "o emoji que cairia no corte sai inteiro");
+  assert.equal(/[\uD800-\uDBFF]$/.test(cut), false);
+  assert.equal(name("y".repeat(71) + "😀 resto").endsWith("😀"), true, "emoji que cabe fica");
+  assert.equal(name("linha 1\n  linha 2\tfim"), "Deck → linha 1 linha 2 fim");
+  assert.equal(name("T".repeat(120)).length, 80);
+});
+
+test("synced_at: ISO com e sem fuso, época em segundos ou ms; lixo vira 0", () => {
+  const at = (v) => C.parseSnapshot({ synced_at: v, sessions: [] }).syncedAt;
+  assert.equal(at("2026-12-17T03:00:00Z"), NOW);
+  assert.equal(at("2026-12-17T03:00:00"), NOW, "sem fuso conta como UTC");
+  assert.equal(at("2026-12-17 03:00:00.250"), NOW + 250);
+  assert.equal(at("2026-12-17T00:00:00-03:00"), NOW);
+  assert.equal(at(NOW), NOW);
+  assert.equal(at(NOW / 1000), NOW);
+  assert.equal(at({ seconds: 1 }), 0);
+  assert.equal(at("ontem"), 0);
+  assert.equal(at(-5), 0);
+  assert.equal(at(NaN), 0);
+});
+
+test("freshness: horário no futuro não conta como recém-sincronizado", () => {
+  assert.equal(C.freshness(NOW, NOW - 60e3).level, "fresh");
+  assert.equal(C.freshness(NOW, NOW + 60e3).level, "fresh", "pequena diferença de relógio é tolerada");
+  assert.deepEqual(C.freshness(NOW, NOW + 3 * 3600e3), { level: "stale", label: "snapshot com horário no futuro" });
+  assert.equal(C.freshness(NOW, 0).level, "none");
+});
+
+test("relTime não arredonda para 60 min", () => {
+  assert.equal(C.relTime(NOW, NOW - 59.7 * 60e3), "há 59 min");
+  assert.equal(C.relTime(NOW, NOW - 60 * 60e3), "há 1 h");
+});
+
+test("chaves herdadas de Object não confundem rótulos, colunas nem atalhos", () => {
+  const odd = C.normalizeSession(raw({ origin: "constructor", environment_kind: "__proto__", status_bucket: "SESSION_STATUS_BUCKET_TOSTRING" }));
+  assert.equal(odd.originLabel, "constructor");
+  assert.equal(odd.envLabel, "  proto  ");
+  assert.equal(typeof odd.bucket, "string");
+  const l = C.sanitizeLayout({ columns: [{ id: "constructor", type: "all" }], pins: [], snippets: ["toString", "constructor", "__proto__", "toString"] });
+  assert.deepEqual(l.columns, [{ id: "constructor", type: "all" }]);
+  assert.deepEqual(l.snippets, ["toString", "constructor", "__proto__"]);
+  const snap = C.parseSnapshot({ synced_at: "2026-12-17T03:00:00Z", sessions: [raw({ id: "session_constructor" }), raw({ id: "session_constructor" })] });
+  assert.equal(snap.sessions.length, 1);
+});
+
+test("limites de atalhos e de fixadas são exportados e respeitados", () => {
+  assert.equal(C.MAX_SNIPPETS, 12);
+  assert.equal(C.MAX_PINS, 200);
+  let l = C.defaultLayout();
+  for (let i = 0; l.snippets.length < C.MAX_SNIPPETS; i++) l = C.addSnippet(l, "atalho " + i);
+  assert.equal(C.addSnippet(l, "um a mais"), l, "no limite, devolve o mesmo layout");
+  const pins = Array.from({ length: C.MAX_PINS }, (_, i) => "session_fixada" + String(i).padStart(4, "0"));
+  const full = C.sanitizeLayout({ columns: [{ id: "pinned", type: "pinned" }], pins: pins.concat(["session_sobrando1"]), snippets: Array.from({ length: 20 }, (_, i) => "s" + i) });
+  assert.equal(full.pins.length, C.MAX_PINS);
+  assert.equal(full.snippets.length, C.MAX_SNIPPETS);
+  assert.equal(C.pin(full, "session_novafixada", null), full, "no limite, fixar devolve o mesmo layout");
+  assert.notEqual(C.pin(full, pins[5], null), full, "reordenar uma já fixada continua valendo");
 });

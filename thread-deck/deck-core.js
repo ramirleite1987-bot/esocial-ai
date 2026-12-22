@@ -27,8 +27,15 @@
   function str(v) {
     return typeof v === "string" ? v : "";
   }
+  function own(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key);
+  }
+  /* Instante em ms. Aceita ISO 8601 (sem fuso conta como UTC) e época numérica em segundos ou ms. */
   function ms(v) {
-    var t = Date.parse(str(v));
+    if (typeof v === "number") return isFinite(v) && v > 0 ? (v < 1e11 ? v * 1000 : v) : 0;
+    var t = str(v).trim();
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(t)) t = t.replace(" ", "T") + "Z";
+    t = Date.parse(t);
     return isFinite(t) ? t : 0;
   }
   function clone(v) {
@@ -56,7 +63,7 @@
   var BUCKET_MAP = { WORKING: "working", BLOCKED: "blocked", REVIEW_READY: "review", COMPLETED: "done", FAILED: "failed" };
   function bucketOf(raw) {
     var b = str(raw && raw.status_bucket).replace(/^SESSION_STATUS_BUCKET_/, "").toUpperCase();
-    if (BUCKET_MAP[b]) return BUCKET_MAP[b];
+    if (own(BUCKET_MAP, b)) return BUCKET_MAP[b];
     var s = str(raw && raw.session_status).replace(/^SESSION_STATUS_/, "").toUpperCase();
     if (s === "RUNNING") return "working";
     if (s === "ARCHIVED") return "done";
@@ -78,13 +85,13 @@
   };
   function originLabel(o) {
     o = str(o);
-    if (ORIGINS[o]) return ORIGINS[o];
+    if (own(ORIGINS, o)) return ORIGINS[o];
     return o ? o.replace(/_/g, " ") : "origem desconhecida";
   }
   var ENV_LABELS = { anthropic_cloud: "nuvem", bridge: "sua máquina" };
   function envLabel(e) {
     e = str(e);
-    return ENV_LABELS[e] || (e ? e.replace(/_/g, " ") : "");
+    return own(ENV_LABELS, e) ? ENV_LABELS[e] : e ? e.replace(/_/g, " ") : "";
   }
 
   function normalizeSession(raw) {
@@ -105,7 +112,8 @@
     return {
       id: id,
       title: str(raw.title).trim() || "(sem título)",
-      bucket: bucketOf(raw),
+      /* Arquivada conta sempre como concluída, qualquer que tenha sido o último estado: assim nenhuma some do deck padrão. */
+      bucket: status === "archived" ? "done" : bucketOf(raw),
       status: status,
       archived: status === "archived",
       running: running,
@@ -127,7 +135,7 @@
     var out = { syncedAt: 0, total: 0, sessions: [] };
     if (!data || typeof data !== "object") return out;
     out.syncedAt = ms(data.synced_at);
-    var seen = {};
+    var seen = Object.create(null);
     (Array.isArray(data.sessions) ? data.sessions : []).forEach(function (r) {
       var s = normalizeSession(r);
       if (s && !seen[s.id]) {
@@ -139,8 +147,12 @@
     return out;
   }
 
+  /* Pede você: travada, com erro, ou parada com uma pergunta em aberto. Arquivada nunca pede,
+     e a pergunta do turno anterior não vale enquanto a thread está trabalhando. */
   function needsYou(s) {
-    return s.bucket === "blocked" || (!!s.needsAction && !s.archived);
+    if (s.archived) return false;
+    if (s.bucket === "blocked" || s.bucket === "failed") return true;
+    return !!s.needsAction && !s.running && s.bucket !== "working";
   }
 
   function counts(sessions) {
@@ -290,8 +302,8 @@
     var base = defaultLayout();
     if (!obj || typeof obj !== "object") return base;
     var out = { v: 1, columns: [], pins: [], snippets: [] };
-    var ids = {};
-    var keys = {};
+    var ids = Object.create(null);
+    var keys = Object.create(null);
     (Array.isArray(obj.columns) ? obj.columns : []).forEach(function (c) {
       if (out.columns.length >= MAX_COLUMNS || !validColumn(c)) return;
       var col = { id: str(c.id), type: c.type };
@@ -302,7 +314,7 @@
       out.columns.push(col);
     });
     if (!Array.isArray(obj.columns)) out.columns = base.columns;
-    var seenPins = {};
+    var seenPins = Object.create(null);
     (Array.isArray(obj.pins) ? obj.pins : []).forEach(function (p) {
       if (out.pins.length < MAX_PINS && isSessionId(p) && !seenPins[p]) {
         seenPins[p] = true;
@@ -310,7 +322,7 @@
       }
     });
     if (Array.isArray(obj.snippets)) {
-      var seenSn = {};
+      var seenSn = Object.create(null);
       obj.snippets.forEach(function (t) {
         t = str(t).trim();
         if (t && t.length <= MAX_SNIPPET_LEN && !seenSn[t] && out.snippets.length < MAX_SNIPPETS) {
@@ -457,7 +469,7 @@
       { type: "env", arg: "bridge" },
       { type: "all" },
     ];
-    var have = {};
+    var have = Object.create(null);
     layout.columns.forEach(function (c) {
       have[columnKey(c)] = true;
     });
@@ -472,7 +484,7 @@
     if (!then) return "sem data";
     var d = Math.max(0, now - then);
     if (d < 45e3) return "agora";
-    if (d < 3600e3) return "há " + Math.max(1, Math.round(d / 60e3)) + " min";
+    if (d < 3600e3) return "há " + Math.min(59, Math.max(1, Math.round(d / 60e3))) + " min";
     if (d < 86400e3) return "há " + Math.max(1, Math.floor(d / 3600e3)) + " h";
     if (d < 2 * 86400e3) return "ontem";
     if (d < 7 * 86400e3) return "há " + Math.floor(d / 86400e3) + " d";
@@ -489,6 +501,7 @@
 
   function freshness(now, syncedAt) {
     if (!syncedAt) return { level: "none", label: "sem snapshot" };
+    if (syncedAt - now > 5 * 60e3) return { level: "stale", label: "snapshot com horário no futuro" };
     var age = Math.max(0, now - syncedAt);
     var level = age < 15 * 60e3 ? "fresh" : age < 3 * 3600e3 ? "aging" : "stale";
     return { level: level, label: "sincronizado " + relTime(now, syncedAt) };
@@ -518,6 +531,14 @@
     return e;
   }
 
+  /* Nome da tarefa agendada: uma linha, até 80 unidades, sem deixar meio par substituto no fim. */
+  function taskName(title) {
+    return ("Deck → " + str(title).replace(/\s+/g, " ").trim())
+      .slice(0, 80)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .trim();
+  }
+
   function buildSendRequest(session, text, now) {
     var body = str(text).trim();
     if (!body) throw fail("empty", "Escreva a mensagem antes de enviar.");
@@ -528,7 +549,7 @@
     return {
       runAt: at,
       input: {
-        name: ("Deck → " + session.title).slice(0, 80),
+        name: taskName(session.title),
         prompt: body,
         initiation: "human_request",
         persistent_session_id: session.id,
@@ -688,6 +709,8 @@
     MAX_COLUMNS: MAX_COLUMNS,
     MAX_TEXT: MAX_TEXT,
     MAX_SNIPPET_LEN: MAX_SNIPPET_LEN,
+    MAX_SNIPPETS: MAX_SNIPPETS,
+    MAX_PINS: MAX_PINS,
     DEFAULT_SNIPPETS: DEFAULT_SNIPPETS,
     fold: fold,
     isSessionId: isSessionId,

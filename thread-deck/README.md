@@ -33,13 +33,15 @@ O arranjo de colunas, as threads fixadas e os atalhos ficam em `deck/layout`. O 
 
 ## Arrastar e soltar
 
-- **Cartão → coluna Fixadas:** fixa a thread (solte sobre outro cartão para escolher a posição).
+- **Cartão → coluna Fixadas:** fixa a thread (solte sobre outro cartão para escolher a posição; soltar nele mesmo não muda nada).
 - **Cartão → compositor:** adiciona a thread aos destinatários.
 - **Cabeçalho de coluna → outra posição:** reordena as colunas.
 - **Atalho → cartão:** envia aquele texto para a thread, com 5 segundos para desfazer.
 - **Atalho → compositor:** coloca o texto na mensagem.
 
-Tudo que o arrasto faz também tem botão: Responder, Juntar e Fixar em cada cartão, e mover ou remover no menu de cada coluna.
+Quase tudo que o arrasto faz também tem botão: Responder, Juntar e Fixar em cada cartão, e mover ou remover no menu de cada coluna. A exceção é a posição dentro de Fixadas: o botão Fixar sempre põe a thread no fim, e a ordem só muda arrastando.
+
+O painel só aceita arrastos que começaram nele. Um link, texto ou arquivo arrastado de fora não envia nem adiciona nada.
 
 ## Testes
 
@@ -52,10 +54,14 @@ npm test
 ```
 
 ```bash
+npx playwright install chromium
+```
+
+```bash
 npm run test:ui
 ```
 
-`npm test` roda só os testes unitários (não precisa de navegador). `npm run test:ui` precisa do Playwright com o Chromium instalado. Para gerar capturas de tela durante os testes de interface, aponte `DECK_SHOTS` para uma pasta existente.
+`npm test` roda só os testes unitários (não precisa de navegador nem do `npm install`). `npm run test:ui` precisa do Chromium do Playwright, que o `npm install` não baixa: é o que o segundo comando faz. Os testes de interface não dependem de rede (as fontes externas são bloqueadas e a página usa as de reserva). Para gerar capturas de tela durante esses testes, aponte `DECK_SHOTS` para uma pasta existente.
 
 ## Publicar como artifact
 
@@ -72,11 +78,19 @@ Publique `index.html`, `deck-core.js` e `deck-app.js` como arquivos do artifact 
 
 Depois, numa conversa do Claude que tenha as ferramentas de sessões e do banco do artifact:
 
-1. Peça para gravar o primeiro `deck/snapshot`.
-2. Crie a tarefa agendada de sincronização ligada a essa conversa, sem horário, e grave o id dela em `deck/config`.
+1. Peça para gravar o primeiro `deck/snapshot`, no formato descrito abaixo.
+2. Crie a tarefa agendada de sincronização ligada a essa conversa, sem horário, e grave o id dela em `deck/config`. O texto da tarefa deve pedir exatamente o que a seção abaixo descreve: listar todas as sessões, montar o documento e regravar `deck/snapshot` com um `synced_at` novo.
+
+Quando a sincronização pelo botão não estiver disponível, a página sugere pedir "atualiza o deck" nessa conversa. É o mesmo pedido: regravar `deck/snapshot`.
 
 ### Formato de `deck/snapshot`
 
 Cada item de `sessions` é a linha da listagem de sessões copiada sem alterar valores, só com estes campos: `id`, `title`, `session_status`, `status_bucket`, `origin`, `environment_kind`, `created_at`, `updated_at` e, quando existirem, `task_summary`, `unread`, `connection_status`, `post_turn_summary` (`needs_action`, `recent_action`) e `tags` (só a que começa com `machine-id:`).
 
-O painel grava todas as sessões não arquivadas e as 25 arquivadas mais recentes. Títulos e resumos são tratados como dados: a página nunca os interpreta como HTML.
+A página nunca grava este documento, só o lê. Quem grava é o agente da sincronização, e ele deve incluir todas as sessões não arquivadas e as 25 arquivadas atualizadas mais recentemente. Por isso as colunas de concluídas e de todas as threads mostram só uma parte das arquivadas.
+
+- `synced_at`: o instante da gravação, em ISO 8601 UTC terminando em `Z` (por exemplo `2026-01-31T12:00:00Z`). A página também entende ISO sem fuso (contado como UTC) e época numérica em segundos ou milissegundos; qualquer outra coisa vale como "sem snapshot". Cada sincronização precisa gravar um `synced_at` maior que o anterior: é assim que a página sabe que terminou.
+- `created_at` e `updated_at`: no mesmo formato, como vêm da listagem.
+- `total`: quantas sessões a listagem devolveu ao todo. É informativo; hoje a página não o exibe.
+
+Títulos e resumos são tratados como dados: a página nunca os interpreta como HTML.
