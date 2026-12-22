@@ -1905,6 +1905,151 @@ test("envio em andamento: registro incerto vindo de outra aba não muda o estado
   await close();
 });
 
+test("sincronizar sem resultado em 15 minutos: erro com o quadro na tela; sem acusar falha quando a espera começou sem nada na tela", async () => {
+  const syncing = (page) => page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  const idle = (page) => page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  /* Os avisos somem sozinhos: o teste guarda cada um que aparece, com o tom. */
+  const record = (page) =>
+    page.evaluate(() => {
+      window.__toasts = [];
+      new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => window.__toasts.push([n.textContent, n.dataset.tone || null])))).observe(document.getElementById("toasts"), { childList: true });
+    });
+  const toasts = (page) => page.evaluate(() => window.__toasts.splice(0));
+  /* Com o quadro na tela e nenhum snapshot novo: a sincronização não respondeu. */
+  let s = await open({ clock: true });
+  await record(s.page);
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.clock.runFor(15 * 60e3 - 20e3);
+  assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
+  await s.page.clock.runFor(21e3);
+  await idle(s.page);
+  let seen = await toasts(s.page);
+  assert.deepEqual(seen.filter((t) => /15 minutos/.test(t[0])), [["A sincronização não respondeu em 15 minutos. Peça “atualiza o deck” na conversa com o Claude.", "crit"]]);
+  await s.close();
+  /* Relógio da página 10 minutos adiantado, nada na tela, clique aos 40 s. A primeira leitura chega 6 minutos
+     depois e já é o resultado, mas pelo relógio deste aparelho foi gravada antes do clique: vale como ponto de
+     partida. O quadro mostra o snapshot novo, e o aviso dos 15 minutos não diz que a sincronização falhou. */
+  s = await open({ clock: Date.now() + 10 * 60e3, delay: { "deck/snapshot": 3600e3 }, wait: false });
+  await s.page.waitForFunction(() => window.claude && document.getElementById("btn-sync"));
+  await record(s.page);
+  await s.page.clock.runFor(40e3);
+  assert.equal(await s.page.locator(".card").count(), 0);
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.clock.runFor(6 * 60e3);
+  await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), { ...snapshot(), synced_at: new Date(Date.now() + 6 * 60e3).toISOString(), sessions: snapshot().sessions.slice(0, 2) });
+  await s.page.waitForSelector(".card");
+  await s.page.clock.runFor(9 * 60e3 - 20e3);
+  assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
+  await s.page.clock.runFor(21e3);
+  await idle(s.page);
+  seen = await toasts(s.page);
+  assert.deepEqual(seen.filter((t) => /15 minutos|Snapshot atualizado|não respondeu/.test(t[0])), [["Nenhum snapshot mais novo chegou em 15 minutos. Se o quadro estiver desatualizado, peça “atualiza o deck” na conversa com o Claude.", null]]);
+  /* A sincronização seguinte, já com o quadro na tela, volta a acusar a falta de resposta. */
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.clock.runFor(15 * 60e3 + 1e3);
+  await idle(s.page);
+  seen = await toasts(s.page);
+  assert.deepEqual(seen.filter((t) => /15 minutos/.test(t[0])).map((t) => t[1]), ["crit"]);
+  await s.close();
+  /* Com a cópia em cache na tela, a leitura velha do servidor também vira ponto de partida, mas havia quadro
+     antes: a falta de resposta é acusada. */
+  s = await open({ clock: true, cacheData: { "deck/snapshot": { ...snapshot(), synced_at: iso(300), sessions: snapshot().sessions.slice(0, 3) } }, delay: { "deck/snapshot": 45e3 } });
+  await record(s.page);
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.clock.runFor(15 * 60e3 + 1e3);
+  await idle(s.page);
+  assert.equal(await s.page.locator('.col[data-col="review"] .card').count(), 2, "a leitura do servidor chegou");
+  seen = await toasts(s.page);
+  assert.deepEqual(seen.filter((t) => /15 minutos|Snapshot atualizado/.test(t[0])).map((t) => t[1]), ["crit"]);
+  await s.close();
+});
+
+test("sincronizar com o cache na tela: a leitura do servidor que chega antes de 2 minutos do clique é ponto de partida; a partir daí segue a regra normal", async () => {
+  const old = { ...snapshot(), synced_at: iso(300), sessions: snapshot().sessions.slice(0, 3) };
+  const run = async (afterMs) => {
+    /* A primeira leitura do servidor chega afterMs depois do clique (ou um pouco mais: o relógio da página também
+       anda sozinho), com um snapshot mais novo que o do cache, gravado 2 minutos antes do clique. */
+    const s = await open({ clock: true, cacheData: { "deck/snapshot": old }, delay: { "deck/snapshot": 3600e3 } });
+    await s.page.clock.runFor(1000);
+    await s.page.click("#btn-sync");
+    await s.page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+    await s.page.clock.runFor(afterMs);
+    await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), snapshot());
+    await s.page.waitForFunction(() => document.querySelectorAll('.col[data-col="review"] .card').length === 2);
+    const out = [await s.page.locator("#btn-sync").textContent(), await s.page.locator(".toast", { hasText: "Snapshot atualizado: 5 threads" }).count()];
+    await s.close();
+    return out;
+  };
+  const before = await run(105e3);
+  assert.match(before[0], /Sincronizando/, "antes de 2 minutos: ponto de partida");
+  assert.equal(before[1], 0);
+  assert.deepEqual(await run(120e3), ["Sincronizar", 1], "aos 2 minutos: regra normal");
+});
+
+test("botão de cartão apertado: o clique entregue a outro cartão vale para o apertado; aperto antigo, ponteiro que subiu ou desceu e cartão refeito não valem", async () => {
+  const { page, errors, close } = await open();
+  const [up, low, far] = [SIDS[2], SIDS[3], SIDS[0]];
+  const rcpts = () => page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.sid));
+  const clear = () => page.evaluate(() => document.querySelectorAll(".rcpt [data-act]").forEach((b) => b.click()));
+  /* Aperto no Juntar de um cartão; o clique chega a "to", em outro cartão, com o ponteiro deslocado em dy. */
+  const tap = (from, to, sel, dy) =>
+    page.evaluate(
+      ([a, b, target, shift]) => {
+        const btn = document.querySelector(`.card[data-sid="${a}"] [data-act="pick"]`);
+        const r = btn.getBoundingClientRect();
+        const at = { bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+        btn.dispatchEvent(new PointerEvent("pointerdown", at));
+        document.querySelector(`.card[data-sid="${b}"] ${target}`).dispatchEvent(new MouseEvent("click", { ...at, detail: 1, clientY: at.clientY + shift }));
+      },
+      [from, to, sel, dy],
+    );
+  await tap(low, up, '[data-act="pick"]', 0);
+  assert.deepEqual(await rcpts(), [low], "o quadro pôs o botão de outro cartão debaixo do ponteiro: vale o cartão apertado");
+  await clear();
+  await tap(low, up, ".card-title", 5);
+  assert.deepEqual(await rcpts(), [low], "5 px ainda é ponteiro parado");
+  await clear();
+  await tap(low, up, ".card-title", 40);
+  assert.deepEqual(await rcpts(), [], "ponteiro que desceu 40 px: nada");
+  await tap(low, up, ".card-title", -40);
+  assert.deepEqual(await rcpts(), [], "ponteiro que subiu 40 px: nada");
+  /* Aperto que não virou clique (botão direito) não sobra para o clique seguinte, com o mouse, ali do lado. */
+  const box = await page.locator(`.card[data-sid="${low}"] [data-act="pick"]`).boundingBox();
+  const edge = [box.x + box.width - 1, box.y + box.height / 2];
+  await page.evaluate(() => {
+    window.__seen = [];
+    document.addEventListener("pointerdown", (e) => window.__seen.push("down" + e.button + (e.target.closest("[data-act]") ? ":botão" : ":vão")), true);
+    document.addEventListener("click", (e) => window.__seen.push("click" + (e.target.closest("[data-act]") ? ":botão" : ":vão")), true);
+  });
+  await page.mouse.click(edge[0], edge[1], { button: "right" });
+  await page.mouse.click(edge[0] + 4, edge[1]);
+  assert.deepEqual(await page.evaluate(() => window.__seen), ["down2:botão", "down0:vão", "click:vão"], "o clique seguinte chegou à página, no vão entre dois botões");
+  assert.deepEqual(await rcpts(), [], "a 4 px do aperto antigo: nada");
+  /* O cartão apertado foi refeito por um snapshot (o título mudou): o botão antigo saiu da página e não vale mais. */
+  const stale = await page.evaluate(
+    ([sid, other, snap]) => {
+      const btn = document.querySelector(`.card[data-sid="${sid}"] [data-act="pick"]`);
+      const r = btn.getBoundingClientRect();
+      const at = { bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+      btn.dispatchEvent(new PointerEvent("pointerdown", at));
+      snap.sessions = snap.sessions.map((x) => (x.id === sid ? { ...x, title: "Título novo" } : x));
+      window.__setDoc("deck/snapshot", snap);
+      const gone = !btn.isConnected;
+      document.querySelector(`.card[data-sid="${other}"] .card-title`).dispatchEvent(new MouseEvent("click", { ...at, detail: 1 }));
+      return gone;
+    },
+    [low, far, snapshot()],
+  );
+  assert.equal(stale, true, "o cartão foi refeito");
+  assert.deepEqual(await rcpts(), [], "botão que saiu da página não vale");
+  assert.deepEqual(errors, []);
+  await close();
+});
+
 test("recarga antes de as threads carregarem: os destinatários guardados continuam guardados", async () => {
   const { page, close } = await open({ hot: { draft: "Rascunho", recipients: ["session_teste03xyz"] }, delay: { "deck/snapshot": 1500 }, wait: false });
   await page.waitForFunction(() => typeof window.__hotSnapshot === "function" && document.getElementById("draft").value === "Rascunho");

@@ -999,7 +999,7 @@
   function stopSync() {
     clearTimeout(S.sync.timer);
     clearInterval(S.sync.ticker);
-    S.sync = { state: "idle", since: 0, baseline: 0, provisional: false, timer: 0, ticker: 0 };
+    S.sync = { state: "idle", since: 0, baseline: 0, provisional: false, blind: false, timer: 0, ticker: 0 };
     renderSync();
     renderLive();
   }
@@ -1013,7 +1013,7 @@
     if (!S.syncTriggerId) return toast(S.configError ? "Não consegui ler a configuração da sincronização. Recarregue o painel." : "A sincronização ainda não foi ligada a este painel. " + ask, S.configError ? "crit" : null);
     if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
     if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
-    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server && (!S.snap.loaded || Date.now() - S.dbSince < SYNC_SETTLE), timer: 0, ticker: 0 };
+    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server && (!S.snap.loaded || Date.now() - S.dbSince < SYNC_SETTLE), blind: false, timer: 0, ticker: 0 };
     renderSync();
     S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
       function () {
@@ -1021,8 +1021,10 @@
         S.sync.state = "waiting";
         S.sync.ticker = setInterval(renderSync, 1000);
         S.sync.timer = setTimeout(function () {
+          var blind = S.sync.blind;
           stopSync();
-          toast("A sincronização não respondeu em 15 minutos. " + ask, "crit");
+          if (blind) toast("Nenhum snapshot mais novo chegou em 15 minutos. Se o quadro estiver desatualizado, peça “atualiza o deck” na conversa com o Claude.");
+          else toast("A sincronização não respondeu em 15 minutos. " + ask, "crit");
         }, SYNC_TIMEOUT);
         renderSync();
         renderLive();
@@ -1074,6 +1076,9 @@
       var late = !first && Date.now() - S.sync.since >= SYNC_LATE;
       if (!(snap.syncedAt > S.sync.since) && !late) {
         S.sync.baseline = snap.syncedAt;
+        /* Sem nada na tela antes, não dá para saber se esta leitura é velha ou se já é o resultado, visto por um
+           relógio adiantado. Se nada mais novo chegar, o aviso dos 15 minutos não acusa falha. */
+        if (first) S.sync.blind = true;
         waiting = false;
       }
     }
