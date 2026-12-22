@@ -1,0 +1,1263 @@
+/* Deck de threads: interface. A lógica pura fica em deck-core.js. */
+(function () {
+  "use strict";
+  var Core = window.DeckCore;
+  var SERVER = Core.SERVER;
+  var QUICK_DELAY = 5000;
+  var SYNC_TIMEOUT = 15 * 60e3;
+  var SENT_KEEP_MS = 14 * 86400e3;
+  var SENT_SHOW_MS = 12 * 3600e3;
+
+  var S = {
+    sessions: [],
+    byId: {},
+    snap: { loaded: false, syncedAt: 0, missing: false, slow: false, error: "" },
+    example: false,
+    exampleWhy: "",
+    layout: Core.defaultLayout(),
+    layoutReady: false,
+    layoutRev: 0,
+    layoutSaved: 0,
+    recipients: [],
+    rcptState: {},
+    draft: "",
+    query: "",
+    sent: [],
+    db: null,
+    mcp: null,
+    caps: { mcp: null, tools: null },
+    syncTriggerId: "",
+    sync: { state: "idle", since: 0, baseline: 0, timer: 0, ticker: 0 },
+    sending: false,
+  };
+
+  var $ = function (id) {
+    return document.getElementById(id);
+  };
+
+  /* ---------- DOM ---------- */
+
+  var ICONS = {
+    inbox: '<path d="M4 13l2.5-7h11L20 13v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 13h4.5a3.5 3.5 0 0 0 7 0H20"/>',
+    pulse: '<path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>',
+    check: '<path d="M4.5 12.5l5 5L19.5 7"/>',
+    archive: '<rect x="3.5" y="4.5" width="17" height="4" rx="1"/><path d="M5.5 8.5v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-9M10 12.5h4"/>',
+    alert: '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4.5M12 17v.4"/>',
+    pin: '<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>',
+    cloud: '<path d="M7 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17.2 9.1 4.5 4.5 0 0 1 17 18z"/>',
+    laptop: '<rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M3 18.5h18"/>',
+    search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+    columns: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15M14.5 4.5v15"/>',
+    open: '<path d="M8 16l8-8M9.5 8H16v6.5"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    more: '<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.8"/>',
+    reply: '<path d="M10 8l-5 4.5 5 4.5"/><path d="M5 12.5h9a5 5 0 0 1 5 5V19"/>',
+    x: '<path d="M6 6l12 12M18 6L6 18"/>',
+    hourglass: '<path d="M7 4h10M7 20h10M8 4c0 4 4 5 4 8s-4 4-4 8M16 4c0 4-4 5-4 8s4 4 4 8"/>',
+    info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.8v.4"/>',
+    left: '<path d="M14.5 6l-6 6 6 6"/>',
+    right: '<path d="M9.5 6l6 6-6 6"/>',
+    trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+  };
+
+  function icon(name, size) {
+    var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    var px = String(size || 16);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", px);
+    svg.setAttribute("height", px);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.innerHTML = ICONS[name] || ""; /* constantes desta página, nunca dados */
+    return svg;
+  }
+
+  function add(el, child) {
+    if (child == null || child === false) return;
+    if (Array.isArray(child)) child.forEach(function (c) { add(el, c); });
+    else el.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+  }
+
+  /* Cria um elemento. Todo texto entra por textContent: nada de dados em innerHTML. */
+  function h(tag, props) {
+    var el = document.createElement(tag);
+    Object.keys(props || {}).forEach(function (k) {
+      var v = props[k];
+      if (v == null || v === false) return;
+      if (k === "class") el.className = v;
+      else if (k === "text") el.textContent = v;
+      else if (k.slice(0, 2) === "on") el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? "" : String(v));
+    });
+    for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    return el;
+  }
+
+  function clip(text, n) {
+    text = String(text || "").replace(/\s+/g, " ").trim();
+    return text.length > n ? text.slice(0, n - 1) + "…" : text;
+  }
+
+  /* ---------- avisos rápidos ---------- */
+
+  function toast(text, tone, opts) {
+    opts = opts || {};
+    var done = false;
+    var el = h("div", { class: "toast", "data-tone": tone || null, role: tone === "crit" ? "alert" : null }, h("span", { text: text }));
+    var close = function () {
+      if (done) return false;
+      done = true;
+      clearTimeout(timer);
+      el.remove();
+      return true;
+    };
+    if (opts.action) {
+      el.appendChild(
+        h("button", {
+          type: "button",
+          text: opts.action,
+          onclick: function () {
+            if (close() && opts.onAction) opts.onAction();
+          },
+        }),
+      );
+    }
+    var timer = setTimeout(function () {
+      if (close() && opts.onTimeout) opts.onTimeout();
+    }, opts.ms || (tone === "crit" ? 9000 : 5000));
+    $("toasts").appendChild(el);
+    return { close: close };
+  }
+
+  /* ---------- menu flutuante ---------- */
+
+  var popAnchor = null;
+  function closePop(refocus) {
+    var pop = $("pop");
+    if (pop.hidden) return;
+    pop.hidden = true;
+    pop.replaceChildren();
+    if (refocus && popAnchor && document.contains(popAnchor)) popAnchor.focus();
+    popAnchor = null;
+  }
+  function openPop(anchor, children) {
+    var pop = $("pop");
+    if (!pop.hidden && popAnchor === anchor) return closePop(true);
+    closePop(false);
+    popAnchor = anchor;
+    pop.replaceChildren();
+    add(pop, children);
+    pop.hidden = false;
+    var r = anchor.getBoundingClientRect();
+    var w = pop.offsetWidth;
+    var ht = pop.offsetHeight;
+    pop.style.left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12)) + "px";
+    pop.style.top = (r.bottom + 6 + ht > window.innerHeight - 8 ? Math.max(8, r.top - ht - 6) : r.bottom + 6) + "px";
+    var first = pop.querySelector("button, input");
+    if (first) first.focus();
+  }
+  function popItem(iconName, label, sub, fn) {
+    return h(
+      "button",
+      {
+        class: "item",
+        type: "button",
+        role: "menuitem",
+        onclick: function () {
+          closePop(true);
+          fn();
+        },
+      },
+      icon(iconName, 16),
+      h("span", null, sub ? h("small", { text: sub }) : null, label),
+    );
+  }
+
+  /* ---------- estado ---------- */
+
+  function setSessions(list) {
+    S.sessions = list;
+    S.byId = {};
+    list.forEach(function (s) {
+      S.byId[s.id] = s;
+    });
+    S.recipients = S.recipients.filter(function (id) {
+      return S.byId[id];
+    });
+  }
+
+  function setLayout(next) {
+    if (next === S.layout) return;
+    S.layout = next;
+    S.layoutRev++;
+    renderBoard();
+    renderSnips();
+    saveLayoutSoon();
+  }
+
+  var saveTimer = 0;
+  var saving = false;
+  function saveLayoutSoon() {
+    if (!S.db || !S.layoutReady) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushLayout, 500);
+  }
+  function flushLayout() {
+    if (saving || S.layoutRev === S.layoutSaved) return;
+    var rev = S.layoutRev;
+    saving = true;
+    S.db
+      .doc("deck/layout")
+      .set(JSON.parse(JSON.stringify(S.layout)))
+      .then(
+        function () {
+          S.layoutSaved = rev;
+          saving = false;
+          if (S.layoutRev !== rev) saveLayoutSoon();
+        },
+        function (e) {
+          saving = false;
+          toast("Não consegui salvar o arranjo das colunas (" + ((e && e.code) || "erro") + "). Ele vale só nesta visita.", "crit");
+        },
+      );
+  }
+
+  function sendState() {
+    if (S.example) return "example";
+    if (S.caps.mcp === null) return "checking";
+    if (S.caps.mcp === false) return "off";
+    if (S.caps.tools && S.caps.tools.indexOf("create_trigger") === -1) return "missing";
+    return "ready";
+  }
+  var SEND_HINT = {
+    example: "Envio desligado nos dados de exemplo.",
+    checking: "Verificando o conector Claude Code Remote…",
+    off: "Esta visualização não tem acesso a conectores. Use a seta do cartão para abrir a thread no Claude.",
+    missing: "O Claude Code Remote não está disponível para esta página (confira em claude.ai → Configurações → Conectores). Use a seta do cartão para abrir a thread no Claude.",
+    ready: "Chega em 1 a 2 min como tarefa agendada: boa para pedir e orientar. Para aprovar ação sensível, abra a thread pela seta do cartão. Ctrl+Enter envia.",
+  };
+
+  /* ---------- topo ---------- */
+
+  function renderLive() {
+    var live = $("live");
+    var text = $("live-text");
+    if (S.example) {
+      live.dataset.level = "example";
+      text.textContent = "exemplo · dados fictícios";
+      return;
+    }
+    if (!S.snap.loaded) {
+      live.dataset.level = "none";
+      text.textContent = S.snap.slow ? "ainda sem resposta do banco" : "lendo suas threads…";
+      return;
+    }
+    var f = Core.freshness(Date.now(), S.snap.syncedAt);
+    var c = Core.counts(S.sessions);
+    var parts = [];
+    if (S.snap.syncedAt) {
+      parts.push(c.working + " trabalhando");
+      parts.push(c.needs + (c.needs === 1 ? " pede você" : " pedem você"));
+    }
+    parts.push(S.sync.state === "idle" ? f.label : "sincronizando…");
+    live.dataset.level = f.level;
+    text.textContent = parts.join(" · ");
+  }
+
+  function renderNotice() {
+    var box = $("notice");
+    var msg = "";
+    var tone = "info";
+    if (S.example) msg = S.exampleWhy;
+    else if (S.snap.error) {
+      msg = "O banco deste painel parou de responder (" + S.snap.error + "). Recarregue a página para tentar de novo.";
+      tone = "warn";
+    } else if (!S.snap.loaded && S.snap.slow) msg = "O banco deste painel ainda não respondeu. Continuo tentando: nada foi perdido.";
+    else if (S.snap.loaded && S.snap.missing) msg = "Ainda não há snapshot das suas threads. Clique em Sincronizar, ou peça “atualiza o deck” na conversa com o Claude.";
+    else if (S.snap.loaded && Core.freshness(Date.now(), S.snap.syncedAt).level === "stale") {
+      msg = "O snapshot tem mais de 3 horas: o estado das threads pode ter mudado. Sincronize para atualizar.";
+      tone = "warn";
+    }
+    box.hidden = !msg;
+    box.dataset.tone = tone;
+    box.replaceChildren();
+    if (msg) add(box, [icon(tone === "warn" ? "alert" : "info", 16), h("p", { text: msg })]);
+  }
+
+  function renderSync() {
+    var btn = $("btn-sync");
+    var st = S.sync.state;
+    btn.disabled = st !== "idle";
+    if (st === "idle") btn.textContent = "Sincronizar";
+    else if (st === "firing") btn.textContent = "Pedindo…";
+    else {
+      var sec = Math.max(0, Math.floor((Date.now() - S.sync.since) / 1000));
+      btn.textContent = "Sincronizando " + Math.floor(sec / 60) + ":" + (sec % 60 < 10 ? "0" : "") + (sec % 60);
+    }
+  }
+
+  /* ---------- quadro ---------- */
+
+  var STATE_LABEL = { working: "Trabalhando", blocked: "Esperando você", review: "Pronta para revisar", done: "Concluída", failed: "Com erro" };
+  function stateLabel(s) {
+    if (s.disconnected) return "Desconectada";
+    if (s.bucket === "done" && s.archived) return "Arquivada";
+    return STATE_LABEL[s.bucket] || s.bucket;
+  }
+
+  function latestSent(sid, now) {
+    var best = null;
+    S.sent.forEach(function (m) {
+      if (m.sid === sid && now - m.at < SENT_SHOW_MS && (!best || m.at > best.at)) best = m;
+    });
+    return best;
+  }
+
+  function sentLine(s, now) {
+    var m = latestSent(s.id, now);
+    if (!m) return null;
+    var head = m.status === "scheduled" ? "Você · agendada para " + Core.clock(m.runAt) : m.status === "unknown" ? "Você · envio incerto às " + Core.clock(m.at) : "Você · não enviada às " + Core.clock(m.at);
+    return h("div", { class: "sent", "data-status": m.status }, h("b", { text: head }), clip(m.text, 160));
+  }
+
+  function cardEl(s) {
+    var now = Date.now();
+    var url = Core.sessionUrl(s.id);
+    var picked = S.recipients.indexOf(s.id) !== -1;
+    var pinned = S.layout.pins.indexOf(s.id) !== -1;
+    var why = Core.sendBlockReason(s);
+    var asks = Core.needsYou(s);
+    return h(
+      "article",
+      { class: "card" + (s.unread ? " unread" : "") + (picked ? " picked" : ""), draggable: "true", role: "listitem", "data-sid": s.id },
+      h("div", { class: "ava", "aria-hidden": "true", text: Core.initials(s.title) }),
+      h("div", { class: "card-top" }, h("span", { class: "who", text: s.originLabel }), h("span", { class: "handle", text: [s.envLabel, s.machine].filter(Boolean).join(" · ") })),
+      h(
+        "p",
+        { class: "meta" },
+        h("time", { "data-ts": String(s.updatedAt), text: Core.relTime(now, s.updatedAt) }),
+        h("span", { "aria-hidden": "true", text: "·" }),
+        h("span", { class: "state", "data-b": s.disconnected ? "failed" : s.bucket, text: stateLabel(s) }),
+        s.unread ? h("span", { text: "· não lida" }) : null,
+      ),
+      h("h3", { class: "card-title", text: s.title }),
+      s.summary ? h("p", { class: "card-text", text: s.summary }) : null,
+      s.needsAction ? h("div", { class: "ask" + (asks ? "" : " old") }, h("p", { class: "eyebrow", text: asks ? "Pede você" : "Ficou pendente" }), h("p", { text: s.needsAction })) : null,
+      sentLine(s, now),
+      h(
+        "div",
+        { class: "acts" },
+        h("button", { class: "chip-btn", type: "button", "data-act": "reply", disabled: !!why, title: why || "Escrever só para esta thread" }, icon("reply", 14), "Responder"),
+        h("button", { class: "chip-btn", type: "button", "data-act": "pick", "aria-pressed": String(picked), disabled: !!why, title: why || (picked ? "Tirar do envio" : "Juntar aos destinatários") }, icon(picked ? "check" : "plus", 14), picked ? "No envio" : "Juntar"),
+        h("button", { class: "chip-btn", type: "button", "data-act": "pin", "aria-pressed": String(pinned), title: pinned ? "Tirar das fixadas" : "Fixar na coluna Fixadas" }, icon("pin", 14), pinned ? "Fixada" : "Fixar"),
+      ),
+      url ? h("a", { class: "icon-btn open", href: url, target: "_blank", rel: "noopener", draggable: "false", title: "Abrir no Claude", "aria-label": "Abrir “" + s.title + "” no Claude" }, icon("open", 17)) : null,
+    );
+  }
+
+  function stateBlock(iconName, title, text) {
+    return h("div", { class: "empty" }, h("div", { class: "tile" }, icon(iconName, 24)), h("h3", { text: title }), h("p", { text: text }));
+  }
+
+  var colEls = {};
+  function buildColumn(col) {
+    var meta = Core.columnMeta(col);
+    var count = h("span", { class: "col-count", title: "Threads nesta coluna" });
+    var body = h("div", { class: "col-body", role: "list" });
+    var menu = h(
+      "button",
+      {
+        class: "icon-btn",
+        type: "button",
+        "aria-haspopup": "true",
+        "aria-label": "Opções da coluna " + meta.title,
+        onclick: function (e) {
+          openColumnMenu(col.id, e.currentTarget);
+        },
+      },
+      icon("more", 18),
+    );
+    var head = h(
+      "header",
+      { class: "col-head", draggable: "true", title: "Arraste para reordenar as colunas" },
+      h("div", { class: "col-icon" }, icon(meta.icon, 19)),
+      h("div", { class: "col-names" }, h("p", { class: "eyebrow", text: meta.eyebrow }), h("h2", { class: "col-title", text: meta.title })),
+      count,
+      menu,
+    );
+    var root = h("section", { class: "col", "data-col": col.id, "data-type": col.type, "aria-label": meta.title }, head, body);
+    return { root: root, body: body, count: count, meta: meta, key: Core.columnKey(col) };
+  }
+
+  function fillColumn(ce, col) {
+    if (!S.example && !S.snap.loaded) {
+      ce.count.textContent = "";
+      ce.body.replaceChildren(
+        S.snap.slow
+          ? stateBlock("hourglass", "Ainda esperando o banco", "O banco deste painel ainda não respondeu. Continuo tentando.")
+          : stateBlock("hourglass", "Lendo suas threads", "Elas aparecem aqui assim que o snapshot carregar."),
+      );
+      return;
+    }
+    var list = Core.columnSessions(col, S.sessions, S.layout, S.query);
+    ce.count.textContent = String(list.length);
+    if (!list.length) {
+      ce.body.replaceChildren(S.query.trim() ? stateBlock("search", "Nada com esse filtro", "Nenhuma thread desta coluna combina com “" + clip(S.query, 40) + "”.") : stateBlock(ce.meta.icon, ce.meta.emptyTitle, ce.meta.emptyText));
+      return;
+    }
+    var top = ce.body.scrollTop;
+    ce.body.replaceChildren.apply(ce.body, list.map(cardEl));
+    ce.body.scrollTop = top;
+  }
+
+  function focusKey() {
+    var ae = document.activeElement;
+    var board = $("board");
+    if (!ae || !board.contains(ae)) return null;
+    var card = ae.closest(".card");
+    var col = ae.closest(".col");
+    return col ? { col: col.dataset.col, sid: card ? card.dataset.sid : "", act: ae.dataset.act || "" } : null;
+  }
+  function restoreFocus(key) {
+    if (!key || !colEls[key.col]) return;
+    var root = colEls[key.col].root;
+    var target = null;
+    if (key.sid) {
+      var card = root.querySelector('.card[data-sid="' + key.sid + '"]');
+      if (card) target = key.act ? card.querySelector('[data-act="' + key.act + '"]') : card.querySelector(".open");
+    } else target = root.querySelector(".col-head .icon-btn");
+    if (target && !target.disabled) target.focus();
+  }
+
+  function renderBoard() {
+    var board = $("board");
+    var key = focusKey();
+    var cols = S.layout.columns;
+    Object.keys(colEls).forEach(function (id) {
+      var keep = cols.some(function (c) {
+        return c.id === id && Core.columnKey(c) === colEls[id].key;
+      });
+      if (!keep) {
+        colEls[id].root.remove();
+        delete colEls[id];
+      }
+    });
+    var placeholder = board.querySelector(".board-empty");
+    if (!cols.length) {
+      if (!placeholder) board.replaceChildren(h("div", { class: "board-empty" }, stateBlock("columns", "Nenhuma coluna", "Use o botão Coluna, no topo, para montar o seu deck.")));
+      return;
+    }
+    if (placeholder) placeholder.remove();
+    cols.forEach(function (col, i) {
+      var ce = colEls[col.id] || (colEls[col.id] = buildColumn(col));
+      if (board.children[i] !== ce.root) board.insertBefore(ce.root, board.children[i] || null);
+      fillColumn(ce, col);
+    });
+    restoreFocus(key);
+  }
+
+  function tickTimes() {
+    var now = Date.now();
+    document.querySelectorAll("time[data-ts]").forEach(function (t) {
+      var txt = Core.relTime(now, Number(t.dataset.ts));
+      if (t.textContent !== txt) t.textContent = txt;
+    });
+    renderLive();
+    renderNotice();
+  }
+
+  function openColumnMenu(colId, anchor) {
+    var idx = -1;
+    S.layout.columns.forEach(function (c, i) {
+      if (c.id === colId) idx = i;
+    });
+    if (idx === -1) return;
+    var refocus = function () {
+      var ce = colEls[colId];
+      if (ce) ce.root.querySelector(".col-head .icon-btn").focus();
+    };
+    openPop(anchor, [
+      idx > 0
+        ? popItem("left", "Mover para a esquerda", "", function () {
+            setLayout(Core.moveColumnBy(S.layout, colId, -1));
+            refocus();
+          })
+        : null,
+      idx < S.layout.columns.length - 1
+        ? popItem("right", "Mover para a direita", "", function () {
+            setLayout(Core.moveColumnBy(S.layout, colId, 1));
+            refocus();
+          })
+        : null,
+      popItem("trash", "Remover coluna", "", function () {
+        var before = S.layout;
+        setLayout(Core.removeColumn(S.layout, colId));
+        toast("Coluna removida.", null, {
+          action: "Desfazer",
+          onAction: function () {
+            setLayout(Core.sanitizeLayout({ columns: before.columns, pins: S.layout.pins, snippets: S.layout.snippets }));
+          },
+        });
+      }),
+    ]);
+  }
+
+  function openAddColumn(anchor) {
+    var full = S.layout.columns.length >= Core.MAX_COLUMNS;
+    var input = h("input", { id: "new-search", type: "text", maxlength: "80", placeholder: "Busca salva, ex.: deploy", "aria-label": "Texto da busca salva", autocomplete: "off" });
+    var items = Core.availableColumns(S.layout).map(function (spec) {
+      var m = Core.columnMeta(spec);
+      return popItem(m.icon, m.title, m.eyebrow, function () {
+        addColumnAndShow(spec);
+      });
+    });
+    openPop(
+      anchor,
+      full
+        ? h("p", { class: "hint", text: "O deck já tem " + Core.MAX_COLUMNS + " colunas. Remova uma para criar outra." })
+        : [
+            items,
+            items.length ? h("div", { class: "sep" }) : null,
+            h(
+              "form",
+              {
+                onsubmit: function (e) {
+                  e.preventDefault();
+                  var q = input.value.trim();
+                  if (!q) return;
+                  closePop(true);
+                  addColumnAndShow({ type: "search", arg: q });
+                },
+              },
+              input,
+              h("button", { class: "btn", type: "submit", text: "Criar" }),
+            ),
+          ],
+    );
+  }
+
+  function addColumnAndShow(spec) {
+    var next = Core.addColumn(S.layout, spec);
+    if (next === S.layout) return toast("Essa coluna já está no deck.");
+    setLayout(next);
+    var ce = colEls[next.columns[next.columns.length - 1].id];
+    if (ce) ce.root.scrollIntoView({ inline: "end", block: "nearest" });
+  }
+
+  /* ---------- compositor ---------- */
+
+  function renderSnips() {
+    var box = $("snips");
+    var nodes = [h("span", { class: "label", text: "Atalhos" })];
+    S.layout.snippets.forEach(function (text) {
+      nodes.push(
+        h(
+          "span",
+          { class: "snip", draggable: "true", "data-snip": text },
+          h("span", { class: "snip-text", role: "button", tabindex: "0", "data-act": "snip-insert", title: "Clique para pôr na mensagem, ou arraste até uma thread para enviar", text: text }),
+          h("button", { class: "snip-x", type: "button", "data-act": "snip-del", "aria-label": "Remover atalho “" + clip(text, 30) + "”" }, icon("x", 12)),
+        ),
+      );
+    });
+    var draft = S.draft.trim().replace(/\s+/g, " ");
+    var canSave = draft && draft.length <= Core.MAX_SNIPPET_LEN && S.layout.snippets.indexOf(draft) === -1;
+    nodes.push(h("button", { class: "chip-btn", id: "btn-save-snip", type: "button", "data-act": "snip-save", disabled: !canSave, title: canSave ? "Guardar o texto atual como atalho" : "Escreva até " + Core.MAX_SNIPPET_LEN + " caracteres para guardar como atalho" }, icon("plus", 13), "Guardar mensagem"));
+    box.replaceChildren.apply(box, nodes);
+  }
+
+  function renderRecipients() {
+    var box = $("rcpts");
+    if (!S.recipients.length) {
+      box.className = "rcpts none";
+      box.replaceChildren(document.createTextNode("Arraste threads para cá, ou use Responder num cartão"));
+      return;
+    }
+    box.className = "rcpts";
+    box.replaceChildren.apply(
+      box,
+      S.recipients.map(function (id) {
+        var s = S.byId[id];
+        var title = s ? s.title : id;
+        return h("span", { class: "rcpt", "data-state": S.rcptState[id] || null, title: title }, h("span", { text: title }), h("button", { type: "button", "data-act": "rcpt-del", "data-sid": id, "aria-label": "Tirar “" + clip(title, 40) + "” do envio" }, icon("x", 12)));
+      }),
+    );
+  }
+
+  function updateSendUi() {
+    var st = sendState();
+    var n = S.recipients.length;
+    var btn = $("btn-send");
+    btn.textContent = S.sending ? "Enviando…" : n > 1 ? "Enviar para " + n : "Enviar";
+    btn.disabled = S.sending || st !== "ready" || !n || !S.draft.trim();
+    var hint = $("dock-hint");
+    hint.textContent = SEND_HINT[st];
+    hint.dataset.tone = st === "off" || st === "missing" ? "warn" : "";
+    var save = $("btn-save-snip");
+    if (save) {
+      var draft = S.draft.trim().replace(/\s+/g, " ");
+      save.disabled = !(draft && draft.length <= Core.MAX_SNIPPET_LEN && S.layout.snippets.indexOf(draft) === -1);
+    }
+  }
+
+  function renderDock() {
+    renderSnips();
+    renderRecipients();
+    updateSendUi();
+  }
+
+  function setDraft(text, focus) {
+    S.draft = text;
+    var ta = $("draft");
+    if (ta.value !== text) ta.value = text;
+    updateSendUi();
+    if (focus) {
+      ta.focus();
+      ta.setSelectionRange(text.length, text.length);
+    }
+  }
+
+  function addRecipient(sid, only) {
+    var why = Core.sendBlockReason(S.byId[sid]);
+    if (why) return toast(why, "crit");
+    S.rcptState = {};
+    if (only) S.recipients = [sid];
+    else if (S.recipients.indexOf(sid) === -1) S.recipients.push(sid);
+    renderRecipients();
+    updateSendUi();
+    renderBoard();
+  }
+  function removeRecipient(sid) {
+    S.recipients = S.recipients.filter(function (id) {
+      return id !== sid;
+    });
+    delete S.rcptState[sid];
+    renderRecipients();
+    updateSendUi();
+    renderBoard();
+  }
+
+  /* ---------- envio ---------- */
+
+  function logSent(m) {
+    if (!S.db) {
+      S.sent = S.sent.concat([m]);
+      return;
+    }
+    var doc = { sid: m.sid, title: clip(m.title, 200), text: String(m.text).slice(0, 1000), at: new Date(m.at).toISOString(), run_at: new Date(m.runAt).toISOString(), status: m.status };
+    if (m.triggerId) doc.trigger_id = m.triggerId;
+    if (m.error) doc.error = clip(m.error, 300);
+    S.db
+      .collection("sent")
+      .add(doc)
+      .catch(function () {
+        S.sent = S.sent.concat([m]);
+        renderBoard();
+      });
+  }
+
+  /* Agenda `text` em cada thread, uma chamada por vez. Nunca repete sozinho: criar tarefa é escrita. */
+  function send(ids, text, fromComposer) {
+    var st = sendState();
+    if (st !== "ready") {
+      toast(SEND_HINT[st], "crit");
+      return Promise.resolve(false);
+    }
+    if (S.sending) {
+      toast("Espere o envio em andamento terminar.");
+      return Promise.resolve(false);
+    }
+    S.sending = true;
+    if (fromComposer) {
+      S.rcptState = {};
+      ids.forEach(function (id) {
+        S.rcptState[id] = "pending";
+      });
+      renderRecipients();
+    }
+    updateSendUi();
+    var ok = [];
+    var failures = [];
+    var runAt = 0;
+    var chain = ids.reduce(function (p, id) {
+      return p.then(function () {
+        var s = S.byId[id];
+        var req;
+        try {
+          req = Core.buildSendRequest(s, text, Date.now());
+        } catch (e) {
+          failures.push(Core.errorInfo(e));
+          S.rcptState[id] = "fail";
+          return;
+        }
+        return S.mcp.callTool(SERVER, "create_trigger", req.input).then(
+          function (res) {
+            ok.push(id);
+            runAt = req.runAt;
+            S.rcptState[id] = "ok";
+            logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: "scheduled", triggerId: Core.triggerIdOf(Core.payloadOf(res)) });
+          },
+          function (e) {
+            var info = Core.errorInfo(e);
+            failures.push(info);
+            S.rcptState[id] = "fail";
+            logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: info.ambiguous ? "unknown" : "failed", error: info.text });
+          },
+        );
+      });
+    }, Promise.resolve());
+    return chain.then(function () {
+      S.sending = false;
+      if (fromComposer) {
+        S.recipients = S.recipients.filter(function (id) {
+          return ok.indexOf(id) === -1;
+        });
+        if (!failures.length) {
+          S.rcptState = {};
+          setDraft("", false);
+        }
+      }
+      if (ok.length) toast((ok.length === 1 ? "Mensagem agendada" : "Mensagem agendada em " + ok.length + " threads") + " · entra às " + Core.clock(runAt) + ".");
+      if (failures.length) toast((failures.length > 1 ? failures.length + " envios falharam. " : "") + failures[0].text, "crit");
+      renderDock();
+      renderBoard();
+      return !failures.length;
+    });
+  }
+
+  function quickSend(sid, text) {
+    var s = S.byId[sid];
+    var st = sendState();
+    var why = Core.sendBlockReason(s) || (st !== "ready" ? SEND_HINT[st] : "");
+    if (why) return toast(why, "crit");
+    toast("Enviando “" + clip(text, 44) + "” para “" + clip(s.title, 40) + "” em 5 s.", null, {
+      action: "Desfazer",
+      ms: QUICK_DELAY,
+      onAction: function () {
+        toast("Envio cancelado.");
+      },
+      onTimeout: function go() {
+        if (S.sending) return void setTimeout(go, 400);
+        send([sid], text, false);
+      },
+    });
+  }
+
+  /* ---------- sincronização ---------- */
+
+  function stopSync() {
+    clearTimeout(S.sync.timer);
+    clearInterval(S.sync.ticker);
+    S.sync = { state: "idle", since: 0, baseline: 0, timer: 0, ticker: 0 };
+    renderSync();
+    renderLive();
+  }
+
+  function requestSync() {
+    if (S.sync.state !== "idle") return;
+    var ask = "Peça “atualiza o deck” na conversa com o Claude.";
+    if (S.example) return toast("Sincronização desligada nos dados de exemplo.");
+    if (!S.syncTriggerId) return toast("A sincronização ainda não foi ligada a este painel. " + ask);
+    if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
+    if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
+    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, timer: 0, ticker: 0 };
+    renderSync();
+    S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
+      function () {
+        if (S.sync.state !== "firing") return;
+        S.sync.state = "waiting";
+        S.sync.ticker = setInterval(renderSync, 1000);
+        S.sync.timer = setTimeout(function () {
+          stopSync();
+          toast("A sincronização não respondeu em 15 minutos. " + ask, "crit");
+        }, SYNC_TIMEOUT);
+        renderSync();
+        renderLive();
+        toast("Sincronização pedida. Um agente relê todas as suas threads: leva de 5 a 8 minutos.");
+      },
+      function (e) {
+        stopSync();
+        toast(Core.errorInfo(e).text, "crit");
+      },
+    );
+  }
+
+  /* ---------- dados ---------- */
+
+  function useExamples(why) {
+    var snap = Core.parseSnapshot(Core.exampleSnapshot(Date.now()));
+    S.example = true;
+    S.exampleWhy = why;
+    S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: false, slow: false, error: "" };
+    setSessions(snap.sessions);
+    renderAll();
+  }
+
+  function applySnapshot(data) {
+    var snap = Core.parseSnapshot(data);
+    var fresh = S.sync.state !== "idle" && snap.syncedAt > S.sync.baseline;
+    S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: !data, slow: false, error: "" };
+    setSessions(snap.sessions);
+    if (fresh) {
+      stopSync();
+      toast("Snapshot atualizado: " + snap.sessions.length + " threads.");
+    }
+    renderAll();
+  }
+
+  function connectDb() {
+    var slowTimer = setTimeout(function () {
+      if (S.snap.loaded) return;
+      S.snap.slow = true;
+      renderAll();
+    }, 10000);
+    var settle = function () {
+      clearTimeout(slowTimer);
+    };
+    window.claude.use("db").then(
+      function (db) {
+        if (!db) {
+          settle();
+          return useExamples("Não consegui abrir o banco deste painel nesta visualização, então estes são dados de exemplo. Abra o painel no Claude para ver suas threads.");
+        }
+        S.db = db;
+        db.doc("deck/snapshot").onSnapshot(
+          function (snap) {
+            var cached = !!(snap.metadata && snap.metadata.fromCache);
+            if (!snap.exists && cached) return; /* ainda não é definitivo */
+            settle();
+            applySnapshot(snap.exists ? snap.data() : null);
+          },
+          function (e) {
+            settle();
+            S.snap.loaded = true;
+            S.snap.error = (e && e.code) || "erro";
+            renderAll();
+          },
+        );
+        db.doc("deck/layout").onSnapshot(
+          function (snap) {
+            var md = snap.metadata || {};
+            if (md.hasPendingWrites) return;
+            var dirty = S.layoutRev !== S.layoutSaved;
+            if (snap.exists && !dirty) {
+              var next = Core.sanitizeLayout(snap.data());
+              if (JSON.stringify(next) !== JSON.stringify(S.layout)) {
+                S.layout = next;
+                renderBoard();
+                renderSnips();
+              }
+            }
+            if (!md.fromCache && !S.layoutReady) {
+              S.layoutReady = true;
+              if (dirty) saveLayoutSoon();
+            }
+          },
+          function () {},
+        );
+        db.doc("deck/config").onSnapshot(
+          function (snap) {
+            var id = snap.exists ? String((snap.data() || {}).sync_trigger_id || "") : "";
+            S.syncTriggerId = /^trig_[A-Za-z0-9]+$/.test(id) ? id : "";
+          },
+          function () {},
+        );
+        var pruned = false;
+        db.collection("sent")
+          .orderBy("at", "asc")
+          .limit(300)
+          .onSnapshot(
+            function (qs) {
+              var now = Date.now();
+              var old = [];
+              S.sent = [];
+              qs.docs.forEach(function (d) {
+                var v = d.data() || {};
+                var at = Date.parse(v.at) || 0;
+                if (now - at > SENT_KEEP_MS) old.push(d.id);
+                else if (Core.isSessionId(v.sid)) S.sent.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
+              });
+              if (!pruned && !(qs.metadata && qs.metadata.fromCache)) {
+                pruned = true;
+                old.slice(0, 25).reduce(function (p, id) {
+                  return p.then(function () {
+                    return db.doc("sent/" + id).delete();
+                  });
+                }, Promise.resolve()).catch(function () {});
+              }
+              if (S.snap.loaded) renderBoard();
+            },
+            function () {},
+          );
+      },
+      function () {
+        settle();
+        useExamples("Não consegui abrir o banco deste painel, então estes são dados de exemplo.");
+      },
+    );
+  }
+
+  function connectMcp() {
+    var done = function () {
+      updateSendUi();
+    };
+    window.claude.use("mcp").then(
+      function (mcp) {
+        if (!mcp) {
+          S.caps.mcp = false;
+          return done();
+        }
+        S.mcp = mcp;
+        mcp.listTools(SERVER).then(
+          function (res) {
+            var srv = ((res && res.servers) || []).filter(function (x) {
+              return x.server === SERVER;
+            })[0];
+            S.caps.tools = srv
+              ? srv.tools.map(function (t) {
+                  return t.name;
+                })
+              : [];
+            S.caps.mcp = true;
+            done();
+          },
+          function () {
+            S.caps.mcp = true; /* sem lista: a própria chamada dirá o que falta */
+            done();
+          },
+        );
+      },
+      function () {
+        S.caps.mcp = false;
+        done();
+      },
+    );
+  }
+
+  function drawIcon() {
+    var c = document.createElement("canvas");
+    c.width = c.height = 256;
+    var g = c.getContext("2d");
+    var rr = function (x, y, w, hh, r) {
+      g.beginPath();
+      g.moveTo(x + r, y);
+      g.arcTo(x + w, y, x + w, y + hh, r);
+      g.arcTo(x + w, y + hh, x, y + hh, r);
+      g.arcTo(x, y + hh, x, y, r);
+      g.arcTo(x, y, x + w, y, r);
+      g.closePath();
+      g.fill();
+    };
+    g.fillStyle = "#1f1e1c";
+    rr(16, 16, 224, 224, 52);
+    g.fillStyle = "#ea7a4f";
+    rr(56, 62, 40, 132, 12);
+    rr(108, 62, 40, 92, 12);
+    rr(160, 62, 40, 112, 12);
+    return c.toDataURL("image/png");
+  }
+
+  function connectDesktop() {
+    window.claude.use("desktop").then(
+      function (desktop) {
+        if (!desktop) return;
+        if (desktop.app && desktop.app.dock) desktop.app.dock.setIcon(drawIcon()).catch(function () {});
+        if (!desktop.install || desktop.window) return;
+        var btn = $("btn-install");
+        var offer = function (state) {
+          if (state === "opened" || state === "cancelled") return;
+          var open = state === "installed" && desktop.install.open;
+          btn.hidden = !(open || state === "available");
+          btn.textContent = open ? "Abrir app" : "Instalar como app";
+          btn.onclick = function () {
+            desktop.install[open ? "open" : "request"]().then(offer, function () {});
+          };
+        };
+        desktop.install.state().then(offer, function () {});
+      },
+      function () {},
+    );
+  }
+
+  /* ---------- arrastar e soltar ---------- */
+
+  var drag = null;
+  function clearMarks() {
+    document.querySelectorAll(".drop-before, .drop-after, .drop-ok, .drop-snip").forEach(function (el) {
+      el.classList.remove("drop-before", "drop-after", "drop-ok", "drop-snip");
+    });
+  }
+  function endDrag() {
+    drag = null;
+    clearMarks();
+    document.body.classList.remove("drag-thread", "drag-column", "drag-snippet");
+    document.querySelectorAll(".dragging").forEach(function (el) {
+      el.classList.remove("dragging");
+    });
+  }
+  function near(e, sel) {
+    return e.target && e.target.closest ? e.target.closest(sel) : null;
+  }
+  /* Coluna antes da qual a arrastada cairia; null = fim. */
+  function columnDropBefore(x) {
+    for (var i = 0; i < S.layout.columns.length; i++) {
+      var id = S.layout.columns[i].id;
+      if (id === drag.value || !colEls[id]) continue;
+      var r = colEls[id].root.getBoundingClientRect();
+      if (x < r.left + r.width / 2) return id;
+    }
+    return null;
+  }
+
+  function bindDrag() {
+    var board = $("board");
+    var dock = $("dock");
+    document.addEventListener("dragstart", function (e) {
+      var kind = "";
+      var value = "";
+      var el = null;
+      var card = near(e, ".card");
+      var snip = near(e, ".snip");
+      var head = near(e, ".col-head");
+      if (card) {
+        kind = "thread";
+        value = card.dataset.sid;
+        el = card;
+      } else if (snip) {
+        kind = "snippet";
+        value = snip.dataset.snip;
+        el = snip;
+      } else if (head) {
+        kind = "column";
+        value = head.parentNode.dataset.col;
+        el = head.parentNode;
+      } else return;
+      drag = { kind: kind, value: value };
+      try {
+        e.dataTransfer.effectAllowed = kind === "column" ? "move" : "copy";
+        e.dataTransfer.setData("text/plain", kind === "thread" ? Core.sessionUrl(value) || value : kind === "snippet" ? value : "");
+      } catch (_) {
+        /* alguns navegadores recusam; o arrasto segue pelo estado interno */
+      }
+      closePop(false);
+      el.classList.add("dragging");
+      document.body.classList.add("drag-" + kind);
+    });
+    document.addEventListener("dragend", endDrag);
+
+    board.addEventListener("dragover", function (e) {
+      if (!drag) return;
+      clearMarks();
+      if (drag.kind === "column") {
+        e.preventDefault();
+        var before = columnDropBefore(e.clientX);
+        if (before) colEls[before].root.classList.add("drop-before");
+        else {
+          var others = S.layout.columns.filter(function (c) {
+            return c.id !== drag.value && colEls[c.id];
+          });
+          if (others.length) colEls[others[others.length - 1].id].root.classList.add("drop-after");
+        }
+      } else if (drag.kind === "thread") {
+        var col = near(e, ".col");
+        if (col && col.dataset.type === "pinned") {
+          e.preventDefault();
+          col.classList.add("drop-ok");
+        }
+      } else if (drag.kind === "snippet") {
+        var card = near(e, ".card");
+        if (card) {
+          e.preventDefault();
+          card.classList.add("drop-snip");
+        }
+      }
+    });
+    board.addEventListener("drop", function (e) {
+      if (!drag) return;
+      var d = drag;
+      if (d.kind === "column") {
+        e.preventDefault();
+        var before = columnDropBefore(e.clientX);
+        endDrag();
+        setLayout(Core.moveColumnBefore(S.layout, d.value, before));
+      } else if (d.kind === "thread") {
+        var col = near(e, ".col");
+        var over = near(e, ".card");
+        if (!col || col.dataset.type !== "pinned") return;
+        e.preventDefault();
+        endDrag();
+        setLayout(Core.pin(S.layout, d.value, over && over.dataset.sid !== d.value ? over.dataset.sid : null));
+      } else if (d.kind === "snippet") {
+        var card = near(e, ".card");
+        if (!card) return;
+        e.preventDefault();
+        endDrag();
+        quickSend(card.dataset.sid, d.value);
+      }
+    });
+
+    dock.addEventListener("dragover", function (e) {
+      if (!drag || drag.kind === "column") return;
+      e.preventDefault();
+      dock.classList.add("drop-ok");
+    });
+    dock.addEventListener("dragleave", function (e) {
+      if (!dock.contains(e.relatedTarget)) dock.classList.remove("drop-ok");
+    });
+    dock.addEventListener("drop", function (e) {
+      if (!drag || drag.kind === "column") return;
+      e.preventDefault();
+      var d = drag;
+      endDrag();
+      if (d.kind === "thread") addRecipient(d.value, false);
+      else setDraft((S.draft.trim() ? S.draft.replace(/\s+$/, "") + " " : "") + d.value, true);
+    });
+  }
+
+  /* ---------- eventos ---------- */
+
+  function bindUi() {
+    $("board").addEventListener("click", function (e) {
+      var btn = near(e, "[data-act]");
+      var card = near(e, ".card");
+      if (!btn || !card) return;
+      var sid = card.dataset.sid;
+      if (btn.dataset.act === "reply") {
+        addRecipient(sid, true);
+        if (S.recipients.length) $("draft").focus();
+      } else if (btn.dataset.act === "pick") {
+        if (S.recipients.indexOf(sid) === -1) addRecipient(sid, false);
+        else removeRecipient(sid);
+      } else if (btn.dataset.act === "pin") {
+        setLayout(S.layout.pins.indexOf(sid) === -1 ? Core.pin(S.layout, sid, null) : Core.unpin(S.layout, sid));
+      }
+    });
+
+    var snipAct = function (e) {
+      var btn = near(e, "[data-act]");
+      if (!btn) return;
+      var snip = near(e, ".snip");
+      var act = btn.dataset.act;
+      if (act === "snip-insert" && snip) setDraft((S.draft.trim() ? S.draft.replace(/\s+$/, "") + " " : "") + snip.dataset.snip, true);
+      else if (act === "snip-del" && snip) setLayout(Core.removeSnippet(S.layout, snip.dataset.snip));
+      else if (act === "snip-save") {
+        var next = Core.addSnippet(S.layout, S.draft);
+        if (next !== S.layout) {
+          setLayout(next);
+          updateSendUi();
+          toast("Atalho guardado.");
+        }
+      }
+    };
+    $("snips").addEventListener("click", snipAct);
+    $("snips").addEventListener("keydown", function (e) {
+      if ((e.key === "Enter" || e.key === " ") && e.target.classList && e.target.classList.contains("snip-text")) {
+        e.preventDefault();
+        snipAct(e);
+      }
+    });
+
+    $("rcpts").addEventListener("click", function (e) {
+      var btn = near(e, '[data-act="rcpt-del"]');
+      if (btn) removeRecipient(btn.dataset.sid);
+    });
+
+    var ta = $("draft");
+    ta.addEventListener("input", function () {
+      S.draft = ta.value;
+      updateSendUi();
+    });
+    var submit = function () {
+      if ($("btn-send").disabled) return;
+      send(S.recipients.slice(), S.draft, true);
+    };
+    ta.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        submit();
+      }
+    });
+    $("btn-send").addEventListener("click", submit);
+
+    var q = $("q");
+    q.addEventListener("input", function () {
+      S.query = q.value;
+      renderBoard();
+    });
+    $("btn-sync").addEventListener("click", requestSync);
+    $("btn-addcol").addEventListener("click", function (e) {
+      openAddColumn(e.currentTarget);
+    });
+
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closePop(true);
+    });
+    document.addEventListener("pointerdown", function (e) {
+      var pop = $("pop");
+      if (!pop.hidden && !pop.contains(e.target) && popAnchor && !popAnchor.contains(e.target)) closePop(false);
+    });
+    window.addEventListener("resize", function () {
+      closePop(false);
+    });
+  }
+
+  function renderAll() {
+    renderLive();
+    renderNotice();
+    renderSync();
+    renderBoard();
+    renderDock();
+  }
+
+  function whenRuntime(cb) {
+    var tries = 0;
+    (function poll() {
+      if (window.claude && typeof window.claude.use === "function") return cb(true);
+      if (++tries > 15) return cb(false);
+      setTimeout(poll, 100);
+    })();
+  }
+
+  function start(saved) {
+    saved = saved && typeof saved === "object" ? saved : {};
+    if (typeof saved.draft === "string") S.draft = saved.draft.slice(0, Core.MAX_TEXT);
+    if (typeof saved.query === "string") S.query = saved.query.slice(0, 80);
+    var keep = Array.isArray(saved.recipients) ? saved.recipients.filter(Core.isSessionId) : [];
+    $("draft").value = S.draft;
+    $("q").value = S.query;
+    bindUi();
+    bindDrag();
+    renderAll();
+    whenRuntime(function (has) {
+      if (!has) return useExamples("Você está vendo dados de exemplo. Abra este painel no Claude para ver e comandar as suas threads.");
+      connectDb();
+      connectMcp();
+      connectDesktop();
+    });
+    /* destinatários guardados só voltam quando as threads carregarem */
+    if (keep.length) {
+      var wait = setInterval(function () {
+        if (!S.snap.loaded) return;
+        clearInterval(wait);
+        S.recipients = keep.filter(function (id) {
+          return S.byId[id] && !Core.sendBlockReason(S.byId[id]);
+        });
+        renderDock();
+        renderBoard();
+      }, 300);
+    }
+    setInterval(tickTimes, 20000);
+  }
+
+  var hot = window.claude && window.claude.hot;
+  if (hot && typeof hot.snapshot === "function") {
+    hot.snapshot(function () {
+      return { draft: S.draft, query: S.query, recipients: S.recipients.slice() };
+    });
+  }
+  if (hot && typeof hot.ready === "function") hot.ready(start);
+  else start((hot && hot.data) || {});
+})();
