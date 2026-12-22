@@ -208,8 +208,12 @@ test("relTime em português", () => {
   assert.equal(ago(20 * 60e3), "há 20 min");
   assert.equal(ago(90 * 60e3), "há 1 h");
   assert.equal(ago(23 * 3600e3), "há 23 h");
-  assert.equal(ago(30 * 3600e3), "ontem");
+  assert.equal(ago(25 * 3600e3), "ontem");
+  assert.equal(ago(30 * 3600e3), "há 2 d", "30 h antes das 03:00 já é anteontem no calendário");
   assert.equal(ago(3 * 86400e3), "há 3 d");
+  assert.equal(ago(6 * 86400e3), "há 6 d");
+  assert.equal(ago(7 * 86400e3), "10/12", "de uma semana em diante mostra a data");
+  assert.equal(C.relTime(Date.parse("2026-12-17T23:30:00Z"), Date.parse("2026-12-16T00:10:00Z")), "ontem", "47 h depois, mas no dia anterior do calendário");
   assert.equal(C.relTime(NOW, Date.parse("2026-11-09T12:00:00Z")), "09/11");
   assert.equal(C.relTime(NOW, Date.parse("2025-11-09T12:00:00Z")), "09/11/25");
   assert.equal(C.relTime(NOW, 0), "sem data");

@@ -77,7 +77,10 @@ function runtime(seed) {
             return () => {};
           }
           (docL[p] = docL[p] || []).push(next);
-          setTimeout(() => next(docSnap(p)), delay[p] || 0);
+          /* cacheFirst: primeiro chega uma leitura vazia do cache, depois a do servidor. */
+          const cached = (seed.cacheFirst || []).includes(p);
+          if (cached) setTimeout(() => next({ id: p.split("/").pop(), exists: false, data: () => undefined, metadata: { fromCache: true, hasPendingWrites: false } }), 0);
+          setTimeout(() => next(docSnap(p)), delay[p] || (cached ? 400 : 0));
           return () => {};
         },
       };
@@ -158,6 +161,8 @@ function runtime(seed) {
   const dock = { setIcon: async (url) => void window.__desktop.push("icon:" + String(url).slice(0, 22)) };
   const desktop = !seed.desktop ? null : seed.desktop === "inside" ? { install, window: {}, app: { dock } } : { install };
   window.claude = { use: async (name) => (name === "db" ? db : name === "mcp" && seed.mcp ? mcp : name === "desktop" ? desktop : null) };
+  /* claude.hot: estado guardado pela versão anterior da página, entregue no início. */
+  if (seed.hot) window.claude.hot = { data: seed.hot, snapshot: (fn) => (window.__hotSnapshot = fn), ready: (cb) => setTimeout(() => cb(seed.hot), 0) };
 }
 
 let browser;
@@ -173,12 +178,13 @@ async function open(opts = {}) {
   /* As fontes vêm da rede: sem elas a página usa as de reserva, e o teste não depende de conexão. */
   await ctx.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.abort());
   const page = await ctx.newPage();
+  if (opts.clock) await page.clock.install();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   if (opts.runtime !== false) {
     const store = { "deck/snapshot": snapshot(), "deck/config": { sync_trigger_id: "trig_sync01" }, ...(opts.store || {}) };
     Object.keys(store).forEach((k) => store[k] === null && delete store[k]);
-    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, desktop: opts.desktop });
+    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, desktop: opts.desktop, cacheFirst: opts.cacheFirst, hot: opts.hot });
   }
   await page.goto(PAGE);
   await page.waitForSelector(opts.runtime === false ? ".notice:not([hidden])" : ".card", { timeout: 8000 });
@@ -211,7 +217,8 @@ test("com snapshot: distribui as threads pelas colunas e nunca interpreta HTML d
   assert.deepEqual(await cardsIn(page, "pinned"), []);
   assert.equal(await page.locator(".card img, .card b:not(.sent b)").count(), 0);
   assert.equal(await page.evaluate(() => window.__xss), undefined);
-  assert.match(await page.locator("#live-text").textContent(), /1 trabalhando · 1 pede você · sincronizado há 2 min/);
+  assert.equal(await page.locator("#live").textContent(), "1 trabalhando · 1 pede você · sincronizado há 2 min");
+  assert.equal(await page.locator("#live-text").textContent(), "1 trabalhando · 1 pede você", "o tempo relativo fica fora da região anunciada");
   assert.equal(await page.locator("#notice").isHidden(), true);
   assert.equal(await page.locator('.col[data-col="needs"] .ask').textContent(), "Pede vocêPosso seguir?");
   assert.equal(await page.locator('.col[data-col="done"] [data-act="reply"]').isDisabled(), true, "arquivada não recebe mensagem");
@@ -607,6 +614,130 @@ test("instalar como app: o botão acompanha o estado e some dentro da janela do 
   assert.equal(await inside.page.locator("#btn-install").isHidden(), true);
   assert.deepEqual(inside.errors, []);
   await inside.close();
+});
+
+test("barra de atalhos: Guardar mensagem fica à vista em tela estreita e atalho longo não esconde o X", async () => {
+  const long = "Verifique o estado do deploy e me diga ".repeat(6).trim();
+  const narrow = await open({ viewport: { width: 900, height: 800 }, store: { "deck/layout": { v: 1, columns: [{ id: "needs", type: "needs" }], pins: [], snippets: ["Continue de onde parou.", long, "Resuma o estado atual em 3 linhas.", "Rode os testes e me diga o resultado."] } } });
+  await narrow.page.waitForFunction(() => document.querySelectorAll(".snip").length === 4);
+  const box = await narrow.page.locator("#btn-save-snip").boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= 900, "o botão de guardar cabe na janela de 900 px");
+  const chip = await narrow.page.locator(".snip").nth(1).boundingBox();
+  assert.ok(chip.width <= 480, "atalho longo é cortado com reticências");
+  assert.equal(await narrow.page.locator(".snip-x").nth(1).isVisible(), true);
+  assert.equal(await narrow.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "sem rolagem lateral na página");
+  await narrow.close();
+});
+
+test("contraste: texto discreto e aviso de erro passam de 4,5:1 nos dois temas", async () => {
+  for (const scheme of ["dark", "light"]) {
+    const { page, close } = await open({ scheme, errors: ["deck/layout"] });
+    await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+    await page.waitForSelector('.toast[data-tone="crit"]');
+    const ratios = await page.evaluate(() => {
+      const rgb = (c) => c.match(/[\d.]+/g).map(Number);
+      const lum = ([r, g, b]) => {
+        const f = (v) => ((v /= 255) <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      };
+      const bgOf = (el) => {
+        for (let n = el; n; n = n.parentElement) {
+          const c = rgb(getComputedStyle(n).backgroundColor);
+          if (c.length < 4 || c[3] > 0.99) return c;
+        }
+        return [255, 255, 255];
+      };
+      const ratio = (sel) => {
+        const el = document.querySelector(sel);
+        const a = lum(rgb(getComputedStyle(el).color));
+        const b = lum(bgOf(el));
+        return Math.round(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)) * 100) / 100;
+      };
+      return { hint: ratio("#dock-hint"), meta: ratio(".card .meta"), handle: ratio(".card .handle"), toast: ratio('.toast[data-tone="crit"]'), empty: ratio(".rcpts.none") };
+    });
+    Object.entries(ratios).forEach(([name, r]) => assert.ok(r >= 4.5, scheme + ": " + name + " tem contraste " + r));
+    await close();
+  }
+});
+
+test("avisos de estado não são reescritos quando nada mudou", async () => {
+  const { page, close } = await open({ clock: true, store: { "deck/snapshot": { ...snapshot(), synced_at: iso(200) } } });
+  assert.match(await page.locator("#notice").textContent(), /mais de 3 horas/);
+  await page.evaluate(() => {
+    window.__mut = { notice: 0, live: 0 };
+    new MutationObserver((m) => (window.__mut.notice += m.length)).observe(document.getElementById("notice"), { childList: true, subtree: true, characterData: true });
+    new MutationObserver((m) => (window.__mut.live += m.length)).observe(document.getElementById("live-text"), { childList: true, subtree: true, characterData: true });
+  });
+  await page.clock.runFor(65000); /* três ciclos do relógio de 20 s e uma virada de minuto */
+  assert.deepEqual(await page.evaluate(() => window.__mut), { notice: 0, live: 0 });
+  assert.match(await page.locator("#live-age").textContent(), /sincronizado há 3 h/);
+  await close();
+});
+
+test("arranjo que nunca chega: depois de 12 s a mudança avisa que não está sendo salva", async () => {
+  const { page, close } = await open({ clock: true, delay: { "deck/layout": 10 * 60e3 } });
+  await page.clock.runFor(13000);
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /vale só nesta visita/);
+  await page.clock.runFor(2000);
+  assert.deepEqual(await page.evaluate(() => window.__writes), []);
+  await close();
+});
+
+test("foco do teclado continua no compositor ou no quadro depois de remover itens", async () => {
+  const { page, close } = await open();
+  const active = () => page.evaluate(() => { const a = document.activeElement; return a.id || a.className || a.tagName; });
+  await page.locator('.col[data-col="needs"] [data-act="pick"]').click();
+  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
+  await page.locator('.rcpt [data-act="rcpt-del"]').first().press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), "rcpt-del", "vai para o próximo destinatário");
+  await page.locator('.rcpt [data-act="rcpt-del"]').first().press("Enter");
+  assert.equal(await active(), "draft", "sem destinatários, vai para a mensagem");
+  await page.fill("#draft", "Atalho de teste");
+  await page.locator("#btn-save-snip").press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".snip").dataset.snip), "Atalho de teste", "vai para o atalho recém-criado");
+  await page.locator('.snip[data-snip="Atalho de teste"] .snip-x').press("Enter");
+  assert.equal(await active(), "snip-x", "vai para o atalho vizinho");
+  await page.locator('.col[data-col="working"] .col-head .icon-btn').click();
+  await page.getByRole("menuitem", { name: /Remover coluna/ }).press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".col").dataset.col), "review", "vai para o menu da coluna vizinha");
+  await close();
+});
+
+test("busca salva funciona sem formulário (iframe sem allow-forms)", async () => {
+  const { page, close } = await open();
+  await page.click("#btn-addcol");
+  assert.equal(await page.locator("#pop form").count(), 0);
+  await page.fill("#new-search", "travada");
+  await page.getByRole("button", { name: "Criar" }).click();
+  assert.deepEqual(await cardsIn(page, "search-travada"), ["Thread travada"]);
+  await close();
+});
+
+test("recarga da página: rascunho, filtro e destinatários guardados voltam", async () => {
+  const { page, errors, close } = await open({ hot: { draft: "Rascunho guardado", query: "thread", recipients: ["session_teste03xyz", "session_teste04xyz", "session_sumiu000"] } });
+  await page.waitForFunction(() => document.querySelectorAll(".rcpt").length === 1);
+  assert.equal(await page.inputValue("#draft"), "Rascunho guardado");
+  assert.equal(await page.inputValue("#q"), "thread");
+  assert.deepEqual(await page.locator(".rcpt > span").allTextContents(), ["Thread pronta"], "arquivada e sumida não voltam como destinatário");
+  assert.deepEqual(await page.evaluate(() => window.__hotSnapshot()), { draft: "Rascunho guardado", query: "thread", recipients: ["session_teste03xyz"] });
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("leitura vinda do cache não vira aviso de falta de snapshot", async () => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await page.addInitScript(runtime, { store: { "deck/snapshot": snapshot() }, mcp: true, tools: ["create_trigger", "fire_trigger"], cacheFirst: ["deck/snapshot"], delay: { "deck/snapshot": 2000 } });
+  await page.goto(PAGE);
+  await page.waitForFunction(() => document.getElementById("live-text").textContent !== "abrindo…");
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator("#notice").isHidden(), true, "a leitura vazia do cache ainda não é definitiva");
+  assert.equal(await page.locator(".card").count(), 0);
+  await page.waitForSelector(".card");
+  assert.equal(await page.locator("#notice").isHidden(), true);
+  await ctx.close();
 });
 
 test("capturas para revisão visual", { skip: !SHOTS }, async () => {

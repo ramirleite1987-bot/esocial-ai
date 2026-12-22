@@ -480,14 +480,20 @@
 
   /* ---------- tempo ---------- */
 
+  function dayStart(t) {
+    var x = new Date(t);
+    return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  }
   function relTime(now, then) {
     if (!then) return "sem data";
     var d = Math.max(0, now - then);
     if (d < 45e3) return "agora";
     if (d < 3600e3) return "há " + Math.min(59, Math.max(1, Math.round(d / 60e3))) + " min";
     if (d < 86400e3) return "há " + Math.max(1, Math.floor(d / 3600e3)) + " h";
-    if (d < 2 * 86400e3) return "ontem";
-    if (d < 7 * 86400e3) return "há " + Math.floor(d / 86400e3) + " d";
+    /* De um dia em diante vale o calendário local: "ontem" é o dia anterior, não "entre 24 e 48 horas". */
+    var days = Math.round((dayStart(now) - dayStart(then)) / 86400e3);
+    if (days <= 1) return "ontem";
+    if (days < 7) return "há " + days + " d";
     var t = new Date(then);
     var out = pad2(t.getDate()) + "/" + pad2(t.getMonth() + 1);
     if (t.getFullYear() !== new Date(now).getFullYear()) out += "/" + String(t.getFullYear()).slice(2);

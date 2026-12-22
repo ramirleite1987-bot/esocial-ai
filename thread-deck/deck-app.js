@@ -5,6 +5,7 @@
   var SERVER = Core.SERVER;
   var QUICK_DELAY = 5000;
   var SYNC_TIMEOUT = 15 * 60e3;
+  var LAYOUT_WAIT = 12e3;
   var SENT_KEEP_MS = 14 * 86400e3;
   var SENT_SHOW_MS = 12 * 3600e3;
 
@@ -247,17 +248,24 @@
 
   /* ---------- topo ---------- */
 
+  function setText(el, value) {
+    if (el.textContent !== value) el.textContent = value;
+  }
+
   function renderLive() {
     var live = $("live");
     var text = $("live-text");
+    var age = $("live-age");
     if (S.example) {
       live.dataset.level = "example";
-      text.textContent = "exemplo · dados fictícios";
+      setText(text, "exemplo · dados fictícios");
+      setText(age, "");
       return;
     }
     if (!S.snap.loaded) {
       live.dataset.level = "none";
-      text.textContent = S.snap.slow ? "ainda sem resposta do banco" : "lendo suas threads…";
+      setText(text, S.snap.slow ? "ainda sem resposta do banco" : "lendo suas threads…");
+      setText(age, "");
       return;
     }
     var f = Core.freshness(Date.now(), S.snap.syncedAt);
@@ -268,9 +276,12 @@
       parts.push(c.needs + (c.needs === 1 ? " pede você" : " pedem você"));
       if (c.failed) parts.push(c.failed + " com erro");
     }
-    parts.push(S.sync.state === "idle" ? f.label : "sincronizando…");
+    /* O tempo relativo muda a cada minuto: fica fora da região anunciada, para o leitor de tela só ouvir mudança real. */
+    var syncing = S.sync.state !== "idle";
+    if (syncing) parts.push("sincronizando…");
     live.dataset.level = f.level;
-    text.textContent = parts.join(" · ");
+    setText(text, parts.join(" · "));
+    setText(age, syncing ? "" : (parts.length ? " · " : "") + f.label);
   }
 
   function renderNotice() {
@@ -287,8 +298,10 @@
       msg = "O snapshot tem mais de 3 horas: o estado das threads pode ter mudado. Sincronize para atualizar.";
       tone = "warn";
     }
+    if (box.dataset.msg === msg && box.dataset.tone === tone && box.hidden === !msg) return; /* nada mudou: não reanuncia */
     box.hidden = !msg;
     box.dataset.tone = tone;
+    box.dataset.msg = msg;
     box.replaceChildren();
     if (msg) add(box, [icon(tone === "warn" ? "alert" : "info", 16), h("p", { text: msg })]);
   }
@@ -500,7 +513,10 @@
         : null,
       popItem("trash", "Remover coluna", "", function () {
         var before = S.layout;
+        var neighbor = (S.layout.columns[idx + 1] || S.layout.columns[idx - 1] || {}).id;
         setLayout(Core.removeColumn(S.layout, colId));
+        var next = neighbor && colEls[neighbor] ? colEls[neighbor].root.querySelector(".col-head .icon-btn") : null;
+        (next || $("btn-addcol")).focus();
         toast("Coluna removida.", null, {
           action: "Desfazer",
           onAction: function () {
@@ -514,6 +530,17 @@
   function openAddColumn(anchor) {
     var full = S.layout.columns.length >= Core.MAX_COLUMNS;
     var input = h("input", { id: "new-search", type: "text", maxlength: "80", placeholder: "Busca salva, ex.: deploy", "aria-label": "Texto da busca salva", autocomplete: "off" });
+    var createSearch = function () {
+      var q = input.value.trim();
+      if (!q) return input.focus();
+      closePop(true);
+      addColumnAndShow({ type: "search", arg: q });
+    };
+    input.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter" || e.isComposing) return;
+      e.preventDefault();
+      createSearch();
+    });
     var items = Core.availableColumns(S.layout).map(function (spec) {
       var m = Core.columnMeta(spec);
       return popItem(m.icon, m.title, m.eyebrow, function () {
@@ -527,20 +554,8 @@
         : [
             items,
             items.length ? h("div", { class: "sep" }) : null,
-            h(
-              "form",
-              {
-                onsubmit: function (e) {
-                  e.preventDefault();
-                  var q = input.value.trim();
-                  if (!q) return;
-                  closePop(true);
-                  addColumnAndShow({ type: "search", arg: q });
-                },
-              },
-              input,
-              h("button", { class: "btn", type: "submit", text: "Criar" }),
-            ),
+            /* Sem <form>: num iframe sem allow-forms o envio de formulário é bloqueado antes do evento. */
+            h("div", { class: "form" }, input, h("button", { class: "btn", type: "button", text: "Criar", onclick: createSearch })),
           ],
     );
   }
@@ -557,7 +572,9 @@
 
   function renderSnips() {
     var box = $("snips");
-    var nodes = [h("span", { class: "label", text: "Atalhos" })];
+    var old = box.querySelector(".snips-strip");
+    var scroll = old ? old.scrollLeft : 0;
+    var nodes = [];
     S.layout.snippets.forEach(function (text) {
       nodes.push(
         h(
@@ -570,8 +587,13 @@
     });
     var draft = S.draft.trim().replace(/\s+/g, " ");
     var canSave = draft && draft.length <= Core.MAX_SNIPPET_LEN && S.layout.snippets.indexOf(draft) === -1;
-    nodes.push(h("button", { class: "chip-btn", id: "btn-save-snip", type: "button", "data-act": "snip-save", disabled: !canSave, title: canSave ? "Guardar o texto atual como atalho" : "Escreva até " + Core.MAX_SNIPPET_LEN + " caracteres para guardar como atalho" }, icon("plus", 13), "Guardar mensagem"));
-    box.replaceChildren.apply(box, nodes);
+    var strip = h("div", { class: "snips-strip" }, nodes);
+    box.replaceChildren(
+      h("span", { class: "label", text: "Atalhos" }),
+      strip,
+      h("button", { class: "chip-btn", id: "btn-save-snip", type: "button", "data-act": "snip-save", disabled: !canSave, title: canSave ? "Guardar o texto atual como atalho" : "Escreva até " + Core.MAX_SNIPPET_LEN + " caracteres para guardar como atalho" }, icon("plus", 13), "Guardar mensagem"),
+    );
+    strip.scrollLeft = scroll;
   }
 
   function renderRecipients() {
@@ -876,6 +898,7 @@
             }
             if (!md.fromCache && !S.layoutReady) {
               S.layoutReady = true;
+              S.layoutBroken = false;
               if (dirty) saveLayoutSoon();
             }
           },
@@ -883,6 +906,10 @@
             S.layoutBroken = true;
           },
         );
+        /* Sem resposta definitiva em 12 s, as mudanças de arranjo passam a avisar que não estão sendo salvas. */
+        setTimeout(function () {
+          if (!S.layoutReady) S.layoutBroken = true;
+        }, LAYOUT_WAIT);
         db.doc("deck/config").onSnapshot(
           function (snap) {
             var id = snap.exists ? String((snap.data() || {}).sync_trigger_id || "") : "";
@@ -1203,13 +1230,22 @@
       var snip = near(e, ".snip");
       var act = btn.dataset.act;
       if (act === "snip-insert" && snip) setDraft((S.draft.trim() ? S.draft.replace(/\s+$/, "") + " " : "") + snip.dataset.snip, true);
-      else if (act === "snip-del" && snip) setLayout(Core.removeSnippet(S.layout, snip.dataset.snip));
-      else if (act === "snip-save") {
+      else if (act === "snip-del" && snip) {
+        var at = S.layout.snippets.indexOf(snip.dataset.snip);
+        setLayout(Core.removeSnippet(S.layout, snip.dataset.snip));
+        var left = $("snips").querySelectorAll(".snip-x");
+        (left[Math.min(at, left.length - 1)] || $("draft")).focus();
+      } else if (act === "snip-save") {
         var next = Core.addSnippet(S.layout, S.draft);
         if (next !== S.layout) {
           setLayout(next);
           updateSendUi();
           toast("Atalho guardado.");
+          var made = $("snips").querySelectorAll(".snip-text");
+          if (made.length) {
+            made[made.length - 1].focus();
+            made[made.length - 1].scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
         } else if (S.layout.snippets.length >= Core.MAX_SNIPPETS) toast("Limite de " + Core.MAX_SNIPPETS + " atalhos. Apague um para guardar outro.", "crit");
       }
     };
@@ -1223,7 +1259,11 @@
 
     $("rcpts").addEventListener("click", function (e) {
       var btn = near(e, '[data-act="rcpt-del"]');
-      if (btn) removeRecipient(btn.dataset.sid);
+      if (!btn) return;
+      var at = S.recipients.indexOf(btn.dataset.sid);
+      removeRecipient(btn.dataset.sid);
+      var left = $("rcpts").querySelectorAll('[data-act="rcpt-del"]');
+      (left[Math.min(at, left.length - 1)] || $("draft")).focus();
     });
 
     var ta = $("draft");

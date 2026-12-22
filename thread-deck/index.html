@@ -17,7 +17,8 @@
   --line: #dbd7ca;
   --text: #1d1c19;
   --muted: #5d5a52;
-  --faint: #8a867b;
+  --faint: #6b675e;
+  --on-crit: #fff;
   --accent: #bd4d26;
   --accent-ink: #ffffff;
   --ok: #2c7a4b;
@@ -37,7 +38,8 @@
     --line: #363431;
     --text: #f4f1e8;
     --muted: #b5b0a3;
-    --faint: #807c72;
+    --faint: #9a958a;
+    --on-crit: #1c110b;
     --accent: #ea7a4f;
     --accent-ink: #1c110b;
     --ok: #7fc694;
@@ -55,7 +57,8 @@
   --line: #363431;
   --text: #f4f1e8;
   --muted: #b5b0a3;
-  --faint: #807c72;
+  --faint: #9a958a;
+  --on-crit: #1c110b;
   --accent: #ea7a4f;
   --accent-ink: #1c110b;
   --ok: #7fc694;
@@ -185,11 +188,13 @@ body.drag-thread .col[data-type="pinned"] .col-icon { background: var(--accent);
 /* ---------- compositor ---------- */
 .dock { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 16px 12px; background: var(--panel); border-top: 1px solid var(--line); }
 .dock.drop-ok { box-shadow: inset 0 2px 0 var(--accent); }
-.snips { display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 1px 0; }
+.snips { display: flex; align-items: center; gap: 6px; }
+.snips-strip { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding: 1px 0 3px; }
+.snips > .chip-btn { flex: none; }
 .snips .label { flex: none; margin-right: 4px; font: 500 11px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--faint); }
 .snip { flex: none; display: inline-flex; align-items: center; height: 28px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); cursor: grab; }
 .snip.dragging { opacity: .5; }
-.snip-text { padding: 0 4px 0 10px; font-size: 12.5px; font-weight: 500; white-space: nowrap; border-radius: 8px; line-height: 26px; }
+.snip-text { max-width: 440px; overflow: hidden; text-overflow: ellipsis; padding: 0 4px 0 10px; font-size: 12.5px; font-weight: 500; white-space: nowrap; border-radius: 8px; line-height: 26px; }
 .snip-x { width: 24px; height: 26px; display: grid; place-items: center; border: 0; background: transparent; color: var(--faint); border-radius: 7px; }
 .snip-x:hover { color: var(--crit); }
 .compose { display: grid; grid-template-columns: minmax(190px, 290px) minmax(0, 1fr) auto; gap: 10px; align-items: stretch; }
@@ -214,7 +219,7 @@ body.drag-thread .rcpts { border-color: var(--accent); background: color-mix(in 
 /* ---------- avisos e menus ---------- */
 .toasts { position: absolute; right: 16px; bottom: 14px; z-index: 30; display: flex; flex-direction: column; gap: 8px; max-width: min(400px, calc(100% - 32px)); pointer-events: none; }
 .toast { pointer-events: auto; display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 14px; border-radius: 11px; background: var(--text); color: var(--bg); font-size: 13.5px; box-shadow: var(--shadow); overflow-wrap: anywhere; }
-.toast[data-tone="crit"] { background: var(--crit); color: #fff; }
+.toast[data-tone="crit"] { background: var(--crit); color: var(--on-crit); }
 .toast button { flex: none; height: 26px; padding: 0 10px; border: 1px solid currentColor; border-radius: 7px; background: transparent; color: inherit; font-size: 12.5px; font-weight: 600; }
 .pop { position: fixed; z-index: 40; width: 250px; max-width: calc(100vw - 24px); padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--shadow); }
 .pop .item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; font-size: 13.5px; }
@@ -223,7 +228,7 @@ body.drag-thread .rcpts { border-color: var(--accent); background: color-mix(in 
 .pop .item small { display: block; font: 400 11px var(--mono); color: var(--faint); text-transform: uppercase; letter-spacing: .07em; }
 .pop .sep { height: 1px; margin: 6px 4px; background: var(--line); }
 .pop .hint { margin: 6px 10px; font-size: 12.5px; color: var(--faint); }
-.pop form { display: flex; gap: 6px; padding: 4px; }
+.pop .form { display: flex; gap: 6px; padding: 4px; }
 .pop input { flex: 1; min-width: 0; height: 30px; padding: 0 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .pop input:focus { outline: 0; border-color: var(--accent); }
 
@@ -238,7 +243,8 @@ body.drag-thread .rcpts { border-color: var(--accent); background: color-mix(in 
   .search input { width: 104px; }
   .compose { grid-template-columns: minmax(0, 1fr) auto; }
   .rcpts { grid-column: 1 / -1; min-height: 40px; }
-  .snip-text { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  .snip-text { max-width: 220px; }
+  .snips .label { display: none; }
 }
 </style>
 </head>
@@ -248,7 +254,7 @@ body.drag-thread .rcpts { border-color: var(--accent); background: color-mix(in 
     <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="4" y="5" width="4.4" height="14" rx="1.4"/><rect x="9.8" y="5" width="4.4" height="10" rx="1.4"/><rect x="15.6" y="5" width="4.4" height="12" rx="1.4"/></svg></span>
     <h1>Deck de threads</h1>
   </div>
-  <p class="live" id="live" data-level="none" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="live-text">abrindo…</span></p>
+  <p class="live" id="live" data-level="none"><span class="dot" aria-hidden="true"></span><span id="live-text" aria-live="polite">abrindo…</span><span id="live-age"></span></p>
   <div class="tools">
     <label class="search" for="q">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
