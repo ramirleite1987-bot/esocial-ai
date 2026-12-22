@@ -115,6 +115,24 @@ function runtime(seed) {
           doc: (id) => db.doc(c + "/" + id),
           add: async (d) => {
             const p = c + "/auto" + ++n;
+            /* __failAdd: quantas das próximas gravações o banco recusa. __failAddLate: a recusada aparece antes como
+               gravação pendente e depois é desfeita, como num cliente que mostra a escrita local na hora.
+               __addDelay: a resposta do banco demora (ms). */
+            const fail = window.__failAdd > 0;
+            if (fail) window.__failAdd--;
+            const late = fail && window.__failAddLate;
+            if (late) {
+              store[p] = clone(d);
+              emit(p);
+            }
+            if (window.__addDelay) await new Promise((r) => setTimeout(r, window.__addDelay));
+            if (fail) {
+              if (late) {
+                delete store[p];
+                emit(p);
+              }
+              throw { code: "unavailable" };
+            }
             store[p] = clone(d);
             window.__writes.push(p);
             emit(p);
@@ -202,6 +220,7 @@ async function open(opts = {}) {
   if (wait) await page.waitForSelector(wait, { timeout: 8000 });
   return { page, errors, close: () => ctx.close() };
 }
+const HINT = "Arraste threads para cá, ou use Responder num cartão";
 const cardsIn = (page, col) => page.locator(`.col[data-col="${col}"] .card .card-title`).allTextContents();
 const colOrder = (page) => page.locator(".col").evaluateAll((els) => els.map((e) => e.dataset.col));
 
@@ -211,6 +230,7 @@ test("sem runtime: mostra exemplos marcados e não deixa enviar", async () => {
   assert.equal(await page.locator("#live-text").textContent(), "exemplo · dados fictícios");
   assert.equal(await page.locator(".col").count(), 5);
   assert.ok((await page.locator(".card").count()) >= 8);
+  assert.equal(await page.locator("#rcpts").textContent(), HINT);
   await page.locator('.col[data-col="needs"] [data-act="reply"]').first().click();
   await page.fill("#draft", "oi");
   assert.equal(await page.locator("#btn-send").isDisabled(), true);
@@ -227,6 +247,7 @@ test("com snapshot: distribui as threads pelas colunas e nunca interpreta HTML d
   assert.deepEqual(await cardsIn(page, "review"), ["Thread pronta", '<img src=x onerror="window.__xss=1">']);
   assert.deepEqual(await cardsIn(page, "done"), ["Thread arquivada"]);
   assert.deepEqual(await cardsIn(page, "pinned"), []);
+  assert.equal(await page.locator("#rcpts").textContent(), HINT, "a caixa de destinatários vazia diz o que fazer, desde o começo");
   assert.equal(await page.locator(".card img, .card b:not(.sent b)").count(), 0);
   assert.equal(await page.evaluate(() => window.__xss), undefined);
   assert.equal(await page.locator("#live").textContent(), "1 trabalhando · 1 pede você · sincronizado há 2 min");
@@ -749,6 +770,8 @@ test("foco do teclado continua no compositor ou no quadro depois de remover iten
   assert.equal(await page.evaluate(() => document.activeElement.dataset.act), "rcpt-del", "vai para o próximo destinatário");
   await page.locator('.rcpt [data-act="rcpt-del"]').first().press("Enter");
   assert.equal(await active(), "draft", "sem destinatários, vai para a mensagem");
+  assert.equal(await page.locator("#rcpts").textContent(), HINT);
+  assert.equal(await page.locator("#rcpts").getAttribute("class"), "rcpts none");
   await page.fill("#draft", "Atalho de teste");
   await page.locator("#btn-save-snip").press("Enter");
   assert.equal(await page.evaluate(() => document.activeElement.closest(".snip").dataset.snip), "Atalho de teste", "vai para o atalho recém-criado");
@@ -825,8 +848,11 @@ const pickTwoAndSend = async (page, text) => {
 const sendDone = (page) => page.waitForFunction(() => document.getElementById("btn-send").textContent !== "Enviando…");
 const SIDS = ["session_teste01xyz", "session_teste02xyz", "session_teste03xyz", "session_teste05xyz"];
 /* Junta as n primeiras threads, escreve e manda; devolve com a primeira chamada ainda em andamento. */
-const pickAndSend = async (page, count, text, delay) => {
+const pick = async (page, count) => {
   for (const sid of SIDS.slice(0, count)) await page.locator(`.card[data-sid="${sid}"] [data-act="pick"]`).first().click();
+};
+const pickAndSend = async (page, count, text, delay) => {
+  await pick(page, count);
   await page.fill("#draft", text);
   await page.evaluate((ms) => (window.__delay = ms), delay);
   await page.click("#btn-send");
@@ -834,6 +860,10 @@ const pickAndSend = async (page, count, text, delay) => {
 };
 /* [estado, dá para tirar] de cada destinatário */
 const chips = (page) => page.locator(".rcpt").evaluateAll((els) => els.map((e) => [e.dataset.state || "", !e.querySelector("button").hasAttribute("aria-disabled")]));
+const states = (page) => page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.state || ""));
+const focused = (page) => page.evaluate(() => [document.activeElement.dataset.act || document.activeElement.id, document.activeElement.dataset.sid || ""]);
+const sentLineOf = (page, sid) => page.locator(`.col:not([data-col="pinned"]) .card[data-sid="${sid}"] .sent`).allTextContents();
+const sentDoc = (sid, status, at, text) => ({ sid, title: "t", text: text || "Oi", at: new Date(at).toISOString(), run_at: new Date(at).toISOString(), status });
 const sentTo = async (page) => (await page.evaluate(() => window.__calls)).map((c) => c.input.persistent_session_id);
 const press = async (page, locator) => {
   const box = await locator.boundingBox();
@@ -1094,12 +1124,24 @@ test("envio em andamento: os destinatários mostram o progresso, e uma recarga n
     page.locator(".rcpt").evaluateAll((els) => els.map((e) => ["g-x", "g-spin", "g-ok"].filter((c) => getComputedStyle(e.querySelector("." + c)).display !== "none").join()));
   assert.deepEqual(await glyphs(), ["g-spin", "g-x"]);
   assert.match(await page.locator(".rcpt").first().getAttribute("title"), /enviando agora/);
+  const labels = () => page.locator(".rcpt button").evaluateAll((els) => els.map((e) => e.getAttribute("aria-label")));
+  assert.deepEqual(await labels(), ["“Thread travada” · enviando agora", "Tirar “Thread pronta” do envio"]);
+  /* O sinal tem tamanho de verdade: não basta o elemento existir. */
+  const signs = (cls) =>
+    page.locator(".rcpt.locked ." + cls).evaluateAll((els) => els.filter((e) => getComputedStyle(e).display !== "none").map((e) => Math.round(Math.min(e.getBoundingClientRect().width, e.getBoundingClientRect().height))));
+  const spin = await signs("g-spin");
+  assert.ok(spin.length === 1 && spin[0] >= 8, "sinal de enviando com " + spin + " px");
+  assert.ok(Number(await page.locator('.rcpt[data-state="pending"]').evaluate((e) => getComputedStyle(e).opacity)) < 1, "quem está na fila fica esmaecida");
   const widths = () => page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width));
   const before = await widths();
   assert.deepEqual(await carried(), ["session_teste03xyz"], "numa recarga agora, só quem ainda não recebeu volta");
   await page.waitForFunction(() => window.__calls.length === 2);
   assert.deepEqual(await chips(page), [["ok", false], ["sending", false]]);
   assert.deepEqual(await glyphs(), ["g-ok", "g-spin"]);
+  assert.deepEqual(await labels(), ["“Thread travada” · mensagem agendada", "“Thread pronta” · enviando agora"]);
+  const done = await signs("g-ok");
+  assert.ok(done.length === 1 && done[0] >= 8, "sinal de enviada com " + done + " px");
+  assert.notEqual(await page.locator('.rcpt[data-state="ok"]').evaluate((e) => getComputedStyle(e).boxShadow), "none", "quem já recebeu ganha o contorno verde");
   assert.deepEqual(await widths(), before, "a largura de cada destinatário não muda quando o X dá lugar ao sinal");
   assert.deepEqual(await carried(), []);
   await sendDone(page);
@@ -1198,7 +1240,14 @@ test("cartão que não mudou continua sendo o mesmo nó quando o quadro é redes
   await page.evaluate(() => window.__setDoc("deck/snapshot", window.__store["deck/snapshot"]));
   await page.fill("#q", "a");
   await page.fill("#q", "");
-  assert.deepEqual((await probes()).map((p) => p[1]), [1, 2], "mesma leitura e filtro desfeito: nenhum cartão é recriado");
+  assert.deepEqual((await probes()).map((p) => p[1]), [1, 2], "mesma leitura, e filtro que não esconde nenhum dos dois: nenhum cartão é recriado");
+  /* Filtro que esconde um dos cartões: o que continua à vista é o mesmo nó, e o outro volta quando o filtro sai. */
+  await page.fill("#q", "pronta");
+  assert.deepEqual(await probes(), [["Thread pronta", 1]]);
+  await page.fill("#q", "");
+  assert.deepEqual((await probes()).map((p) => p[0]), ["Thread pronta", '<img src=x onerror="window.__xss=1">']);
+  assert.equal((await probes())[0][1], 1);
+  await page.locator('.col[data-col="review"] .card').evaluateAll((els) => els.forEach((e, i) => (e.probe = i + 1)));
   /* Mudou o título de uma thread: só o cartão dela é refeito. */
   await page.evaluate(() => {
     const s = JSON.parse(JSON.stringify(window.__store["deck/snapshot"]));
@@ -1212,6 +1261,17 @@ test("cartão que não mudou continua sendo o mesmo nó quando o quadro é redes
   assert.equal(await page.locator('.col[data-col="review"] [data-act="pick"]').nth(1).textContent(), "No envio");
   await page.locator('.col[data-col="review"] [data-act="pin"]').nth(1).click();
   assert.equal(await page.locator('.col[data-col="review"] [data-act="pin"]').nth(1).textContent(), "Fixada");
+  /* O destinatário também é o mesmo nó quando a thread muda de nome, e passa a mostrar e anunciar o nome novo. */
+  await page.locator(".rcpt").evaluate((e) => (e.probe = 7));
+  await page.evaluate(() => {
+    const s = JSON.parse(JSON.stringify(window.__store["deck/snapshot"]));
+    s.sessions[4].title = "Outro nome";
+    window.__setDoc("deck/snapshot", s);
+  });
+  await page.waitForFunction(() => document.querySelector(".rcpt-name").textContent === "Outro nome");
+  assert.equal(await page.locator(".rcpt").evaluate((e) => e.probe), 7);
+  assert.equal(await page.locator(".rcpt").getAttribute("title"), "Outro nome");
+  assert.equal(await page.locator(".rcpt button").getAttribute("aria-label"), "Tirar “Outro nome” do envio");
   await close();
 });
 
@@ -1266,34 +1326,202 @@ test("envio que falha com destinatário tirado no meio: o aviso de erro também 
   await pickTwoAndSend(page, "Resumo, por favor.");
   await page.locator('.rcpt[data-state="pending"] [data-act="rcpt-del"]').click();
   await sendDone(page);
-  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /nope.* 1 thread tirada da lista não recebeu\.$/);
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /recusou: nope\. 1 thread tirada da lista não recebeu\.$/);
   assert.equal(await page.inputValue("#draft"), "Resumo, por favor.");
   await close();
 });
 
-test("envio incerto: um envio seguinte confirmado para a thread encerra a marca; um que falha, não", async () => {
+test("envio incerto: nova tentativa que falha não tira a marca, pelo compositor ou por atalho", async () => {
   const { page, close } = await open();
   await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
   await page.fill("#draft", "Pode seguir.");
   await page.evaluate(() => (window.__failNext = { code: "upstream_error", message: "" }));
   await page.click("#btn-send");
   await page.waitForSelector('.rcpt[data-state="unknown"]');
-  const states = () => page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.state || ""));
-  /* Um envio por atalho para a mesma thread falha de vez: continua sem se saber se o primeiro chegou. */
-  const snip = page.locator(".snip").first();
-  const card = page.locator('.col[data-col="needs"] .card').first();
+  /* Nova tentativa pelo compositor falha de vez: continua sem se saber se a primeira chegou. Ninguém mexeu na lista. */
   await page.evaluate(() => (window.__failNext = { code: "tool_error", message: "nope" }));
-  await snip.dragTo(card);
-  await page.waitForFunction(() => window.__calls.length === 2, null, { timeout: 9000 });
-  await page.waitForFunction(() => /não enviada às/.test(document.querySelector('.col[data-col="needs"] .sent').textContent));
-  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
-  assert.deepEqual(await states(), ["unknown", ""], "depois de uma falha definitiva, e de mexer na lista, a marca continua");
-  /* Agora um envio por atalho funciona: a marca sai na hora, sem depender de mexer na lista. */
-  await snip.dragTo(card);
+  await page.click("#btn-send");
+  await page.waitForFunction(() => window.__calls.length === 2);
+  await sendDone(page);
+  assert.deepEqual(await states(page), ["unknown"], "a falha definitiva da nova tentativa não esconde o envio incerto");
+  assert.match(await page.locator(".rcpt").getAttribute("title"), /envio incerto: confira a thread antes de repetir/);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /não enviada às/, "o cartão mostra o último envio, que foi a falha");
+  /* Um atalho para a mesma thread também falha de vez: a marca fica. */
+  await page.evaluate(() => (window.__failNext = { code: "tool_error", message: "nope" }));
+  await page.locator(".snip").first().dragTo(page.locator('.col[data-col="needs"] .card').first());
   await page.waitForFunction(() => window.__calls.length === 3, null, { timeout: 9000 });
-  await page.waitForFunction(() => /agendada para/.test(document.querySelector('.col[data-col="needs"] .sent').textContent));
-  assert.deepEqual(await states(), ["", ""]);
-  assert.doesNotMatch(await page.locator(".rcpt").first().getAttribute("title"), /incerto/);
+  await page.waitForFunction(() => document.querySelectorAll(".toast[data-tone=crit]").length >= 3);
+  assert.deepEqual(await states(page), ["unknown"]);
+  await close();
+});
+
+test("envio incerto: um envio seguinte confirmado encerra a marca na hora, venha de outra aba ou de um atalho", async () => {
+  const { page, close } = await open();
+  await page.evaluate(() => (window.__failNext = [{ code: "upstream_error", message: "" }, { code: "upstream_error", message: "" }]));
+  await pickTwoAndSend(page, "Pode seguir.");
+  await sendDone(page);
+  assert.deepEqual(await states(page), ["unknown", "unknown"]);
+  /* Outra aba confirma um envio para a primeira thread: chega pelo registro, sem ninguém mexer na lista aqui. */
+  await page.evaluate((d) => window.__setDoc("sent/outra", d), sentDoc(SIDS[0], "scheduled", Date.now() + 1000, "De outra aba"));
+  await page.waitForFunction(() => !document.querySelector(".rcpt").dataset.state);
+  assert.deepEqual(await states(page), ["", "unknown"]);
+  /* Um atalho confirmado para a segunda, de novo sem mexer na lista. */
+  await page.locator(".snip").first().dragTo(page.locator('.col[data-col="review"] .card').first());
+  await page.waitForFunction(() => window.__calls.length === 3, null, { timeout: 9000 });
+  await page.waitForFunction(() => !document.querySelectorAll(".rcpt")[1].dataset.state);
+  assert.deepEqual(await states(page), ["", ""]);
+  assert.doesNotMatch(await page.locator(".rcpt").nth(1).getAttribute("title"), /incerto/);
+  await close();
+});
+
+test("registro de envio que o banco recusou continua valendo nesta visita", async () => {
+  const { page, close } = await open();
+  const stored = () => page.evaluate(() => Object.keys(window.__store).filter((k) => k.startsWith("sent/")).length);
+  await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+  await page.fill("#draft", "Pode seguir.");
+  /* Envio incerto, e o banco demora e depois recusa a gravação do registro. O envio aparece na hora, sem esperar o banco. */
+  await page.evaluate(() => ((window.__failNext = { code: "upstream_error", message: "" }), (window.__failAdd = 1), (window.__addDelay = 700)));
+  await page.click("#btn-send");
+  await sendDone(page);
+  assert.deepEqual(await states(page), ["unknown"]);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /envio incerto às/);
+  await page.waitForTimeout(900);
+  await page.evaluate(() => (window.__addDelay = 0));
+  assert.equal(await stored(), 0);
+  assert.deepEqual(await states(page), ["unknown"]);
+  /* Chega outro registro (um envio feito em outra aba): a coleção é relida, e o envio incerto não some daqui. */
+  await page.evaluate((d) => window.__setDoc("sent/outra", d), sentDoc(SIDS[2], "scheduled", Date.now(), "De outra aba"));
+  await page.waitForFunction((sid) => !!document.querySelector('.card[data-sid="' + sid + '"] .sent'), SIDS[2]);
+  assert.deepEqual(await states(page), ["unknown"]);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /envio incerto às/);
+  /* Nova tentativa confirmada, com o registro recusado de novo (desta vez ele chega a aparecer como gravação
+     pendente antes de ser desfeito): a marca termina e não volta na leitura seguinte. */
+  await page.evaluate(() => ((window.__failAdd = 1), (window.__failAddLate = true)));
+  await page.click("#btn-send");
+  await sendDone(page);
+  assert.equal(await page.locator(".rcpt").count(), 0);
+  assert.equal(await stored(), 1);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /agendada para/);
+  await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+  assert.deepEqual(await states(page), [""]);
+  await page.evaluate((d) => window.__setDoc("sent/outra2", d), sentDoc(SIDS[2], "scheduled", Date.now() + 5, "Mais uma"));
+  await page.waitForFunction((sid) => /Mais uma/.test(document.querySelector('.card[data-sid="' + sid + '"] .sent').textContent), SIDS[2]);
+  assert.deepEqual(await states(page), [""]);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /agendada para/);
+  await close();
+});
+
+test("marcas de envio valem 12 horas, também com a página parada", async () => {
+  const min = 60e3;
+  const store = { "sent/a": sentDoc(SIDS[0], "unknown", Date.now() - (12 * 60 - 2) * min), "sent/b": sentDoc(SIDS[2], "unknown", Date.now() - (12 * 60 + 2) * min) };
+  const { page, close } = await open({ clock: true, store, hot: { recipients: [SIDS[0], SIDS[2]] } });
+  await page.waitForFunction(() => document.querySelectorAll(".rcpt").length === 2 && !!document.querySelector(".card .sent"));
+  assert.deepEqual(await states(page), ["unknown", ""], "11 h 58 min ainda marca; 12 h 02 min não");
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /envio incerto às/);
+  assert.deepEqual(await sentLineOf(page, SIDS[2]), []);
+  /* A página fica parada e o primeiro envio também passa das 12 horas: sai sozinho, sem ninguém mexer em nada. */
+  await page.clock.runFor(3 * min);
+  assert.deepEqual(await states(page), ["", ""]);
+  assert.deepEqual(await sentLineOf(page, SIDS[0]), []);
+  await close();
+});
+
+test("envio confirmado depois de um incerto com horário adiantado (outro aparelho) encerra a marca", async () => {
+  const ahead = Date.now() + 5 * 60e3;
+  const { page, close } = await open({ store: { "sent/a": sentDoc(SIDS[0], "unknown", ahead) }, hot: { draft: "Pode seguir.", recipients: [SIDS[0]] } });
+  await page.waitForSelector('.rcpt[data-state="unknown"]');
+  await page.click("#btn-send");
+  await sendDone(page);
+  assert.match((await sentLineOf(page, SIDS[0]))[0], /agendada para/, "o último envio é o confirmado, mesmo com o relógio do outro aparelho adiantado");
+  await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+  assert.deepEqual(await states(page), [""]);
+  const ats = await page.evaluate(() => Object.entries(window.__store).filter(([k]) => k.startsWith("sent/")).map(([, v]) => [v.status, Date.parse(v.at)]));
+  assert.ok(ats.find((x) => x[0] === "scheduled")[1] > ahead, "o registro novo fica depois do último conhecido para a thread");
+  await close();
+});
+
+test("segundo envio para a mesma thread: o cartão passa a mostrar o texto do último", async () => {
+  const { page, close } = await open();
+  for (const text of ["Primeira mensagem.", "Segunda mensagem."]) {
+    await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+    await page.fill("#draft", text);
+    await page.click("#btn-send");
+    await page.waitForFunction((t) => (document.querySelector('.col[data-col="needs"] .sent') || {}).textContent.includes(t), text);
+    await sendDone(page);
+  }
+  const line = (await sentLineOf(page, SIDS[0]))[0];
+  assert.match(line, /agendada para \d\d:\d\dSegunda mensagem\.$/);
+  /* Um terceiro envio, feito em outra aba, chega só pelo registro: nada mais muda no cartão além do texto. */
+  await page.evaluate((d) => window.__setDoc("sent/outra", d), sentDoc(SIDS[0], "scheduled", Date.now() + 2000, "Terceira, de outra aba."));
+  await page.waitForFunction(() => /Terceira, de outra aba\.$/.test(document.querySelector('.col[data-col="needs"] .sent').textContent), null, { timeout: 5000 });
+  await close();
+});
+
+test("Fixadas: reordenar por arrasto, ou por mudança vinda de outra aba, move os mesmos cartões", async () => {
+  const layout = { v: 1, columns: [{ id: "pinned", type: "pinned" }], pins: SIDS.slice(0, 3), snippets: [] };
+  const { page, close } = await open({ store: { "deck/layout": layout } });
+  await page.waitForFunction(() => document.querySelectorAll('.col[data-col="pinned"] .card').length === 3);
+  const cards = page.locator('.col[data-col="pinned"] .card');
+  await cards.evaluateAll((els) => els.forEach((e, i) => (e.probe = i + 1)));
+  const order = () => cards.evaluateAll((els) => els.map((e) => [e.dataset.sid, e.probe || 0]));
+  /* A terceira solta em cima da primeira entra antes dela. */
+  await cards.nth(2).dragTo(cards.nth(0));
+  assert.deepEqual(await order(), [[SIDS[2], 3], [SIDS[0], 1], [SIDS[1], 2]]);
+  await page.waitForFunction(() => window.__writes.includes("deck/layout"));
+  assert.deepEqual(await page.evaluate(() => window.__store["deck/layout"].pins), [SIDS[2], SIDS[0], SIDS[1]]);
+  /* Outra aba inverte a ordem. */
+  await page.evaluate((l) => window.__setDoc("deck/layout", l), { ...layout, pins: [SIDS[1], SIDS[0], SIDS[2]] });
+  assert.deepEqual(await order(), [[SIDS[1], 2], [SIDS[0], 1], [SIDS[2], 3]]);
+  await close();
+});
+
+test("envio em andamento: quem já recebeu também não sai, e Enter num destinatário travado não muda nada", async () => {
+  const { page, close } = await open();
+  await pickAndSend(page, 3, "Resumo, por favor.", 1800);
+  await page.waitForFunction(() => window.__calls.length === 2);
+  const refused = () => page.locator(".toast", { hasText: "não dá mais para tirar deste envio" }).count();
+  const now = [["ok", false], ["sending", false], ["pending", true]];
+  /* A primeira já recebeu: o botão No envio do cartão dela só avisa. */
+  await page.locator(`.card[data-sid="${SIDS[0]}"] [data-act="pick"]`).first().click();
+  assert.equal(await refused(), 1);
+  assert.deepEqual(await chips(page), now);
+  /* Enter no destinatário que está recebendo: avisa, e o foco e a lista ficam como estavam. */
+  await page.locator(`.rcpt[data-sid="${SIDS[1]}"] [data-act="rcpt-del"]`).focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await refused(), 2);
+  assert.deepEqual(await focused(page), ["rcpt-del", SIDS[1]]);
+  assert.deepEqual(await chips(page), now);
+  await sendDone(page);
+  assert.deepEqual(await sentTo(page), SIDS.slice(0, 3));
+  await close();
+});
+
+test("tirar destinatário pelo teclado: o foco vai para o seguinte e, sem ele, para o anterior", async () => {
+  const { page, close } = await open();
+  await pick(page, 4);
+  await page.locator(`.rcpt[data-sid="${SIDS[1]}"] [data-act="rcpt-del"]`).focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await focused(page), ["rcpt-del", SIDS[2]], "tirou uma do meio: vai para a seguinte");
+  await page.locator(`.rcpt[data-sid="${SIDS[3]}"] [data-act="rcpt-del"]`).focus();
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await focused(page), ["rcpt-del", SIDS[2]], "tirou a última: vai para a anterior mais próxima");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await focused(page), ["rcpt-del", SIDS[0]]);
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await focused(page), ["draft", ""]);
+  await close();
+});
+
+test("envio com uma confirmada, uma que falha e uma tirada: só o aviso de sucesso conta quem ficou de fora", async () => {
+  const { page, close } = await open();
+  await page.evaluate(() => (window.__failNext = [null, { code: "tool_error", message: "nope" }]));
+  await pickAndSend(page, 3, "Resumo, por favor.", 700);
+  await page.locator(`.rcpt[data-sid="${SIDS[2]}"] [data-act="rcpt-del"]`).click();
+  await sendDone(page);
+  assert.match(await page.locator(".toast", { hasText: "Mensagem agendada" }).textContent(), /entra às \d\d:\d\d\. 1 thread tirada da lista não recebeu\.$/);
+  const crit = await page.locator('.toast[data-tone="crit"]').textContent();
+  assert.match(crit, /recusou: nope$/);
+  assert.deepEqual(await sentTo(page), SIDS.slice(0, 2));
   await close();
 });
 
@@ -1344,6 +1572,11 @@ test("sincronizar clicado antes da leitura do servidor: essa leitura é o ponto 
   await s.page.waitForTimeout(150);
   assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
   assert.equal(await s.page.locator(".toast", { hasText: "Snapshot atualizado" }).count(), 0);
+  /* A mesma leitura do servidor, entregue de novo, continua sendo o ponto de partida. */
+  await s.page.evaluate(() => window.__setDoc("deck/snapshot", window.__store["deck/snapshot"]));
+  await s.page.waitForTimeout(150);
+  assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
+  assert.equal(await s.page.locator(".toast", { hasText: "Snapshot atualizado" }).count(), 0);
   await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), fresh());
   await s.page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
   assert.match(await s.page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
@@ -1359,6 +1592,42 @@ test("sincronizar clicado antes da leitura do servidor: essa leitura é o ponto 
   assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
   await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), fresh());
   await s.page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  await s.close();
+});
+
+test("sincronizar clicado logo ao abrir: se a primeira leitura do servidor já é o resultado, a espera termina", async () => {
+  /* O servidor guarda o mesmo que o cache e não entrega mais nada até o snapshot mudar. */
+  const old = { ...snapshot(), synced_at: iso(300) };
+  const { page, close } = await open({ store: { "deck/snapshot": old }, cacheData: { "deck/snapshot": old }, delay: { "deck/snapshot": 10 * 60e3 } });
+  await page.click("#btn-sync");
+  await page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  await page.waitForTimeout(300);
+  await page.evaluate((d) => window.__setDoc("deck/snapshot", d), { ...snapshot(), synced_at: new Date().toISOString(), sessions: snapshot().sessions.slice(0, 2) });
+  await page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  assert.match(await page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
+  await close();
+});
+
+test("sincronizar só com o cache na tela: leitura velha do servidor é ponto de partida nos primeiros 30 s da visita; depois vale a regra normal", async () => {
+  const old = { ...snapshot(), synced_at: iso(300), sessions: snapshot().sessions.slice(0, 3) };
+  const syncing = (page) => page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  /* Clique logo ao abrir; a leitura do servidor (snapshot de 2 minutos antes) só chega 45 s depois. */
+  let s = await open({ clock: true, cacheData: { "deck/snapshot": old }, delay: { "deck/snapshot": 45e3 } });
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.clock.runFor(46e3);
+  assert.equal(await s.page.locator('.col[data-col="review"] .card').count(), 2, "a leitura do servidor chegou");
+  assert.match(await s.page.locator("#btn-sync").textContent(), /Sincronizando/);
+  assert.equal(await s.page.locator(".toast", { hasText: "Snapshot atualizado" }).count(), 0);
+  await s.close();
+  /* Clique feito com a página aberta há mais de 30 s: o cache já é tido como o que o servidor guarda. */
+  s = await open({ clock: true, cacheData: { "deck/snapshot": old }, delay: { "deck/snapshot": 10 * 60e3 } });
+  await s.page.clock.runFor(31e3);
+  await s.page.click("#btn-sync");
+  await syncing(s.page);
+  await s.page.evaluate((d) => window.__setDoc("deck/snapshot", d), snapshot());
+  await s.page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  assert.match(await s.page.locator(".toast").last().textContent(), /Snapshot atualizado: 5 threads/);
   await s.close();
 });
 
@@ -1387,6 +1656,14 @@ test("capturas para revisão visual", { skip: !SHOTS }, async () => {
   await phone.page.screenshot({ path: path.join(SHOTS, "celular-enviando.png") });
   await sendDone(phone.page);
   await phone.close();
+  /* Compositor ao abrir (caixa de destinatários vazia) e depois de um envio com falha e com resultado incerto. */
+  const dock = await open();
+  await dock.page.locator("#dock").screenshot({ path: path.join(SHOTS, "compositor-vazio.png") });
+  await dock.page.evaluate(() => (window.__failNext = [{ code: "tool_error", message: "nope" }, { code: "upstream_error", message: "" }]));
+  await pickAndSend(dock.page, 3, "Resumo, por favor.", 100);
+  await sendDone(dock.page);
+  await dock.page.locator("#dock").screenshot({ path: path.join(SHOTS, "compositor-falhas.png") });
+  await dock.close();
   /* Compositor com um envio pela metade: enviada, enviando e na fila. */
   for (const scheme of ["dark", "light"]) {
     const wide = await open({ scheme });

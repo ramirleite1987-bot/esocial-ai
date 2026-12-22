@@ -8,7 +8,7 @@
   var LAYOUT_WAIT = 12e3;
   var SENT_KEEP_MS = 14 * 86400e3;
   var SENT_SHOW_MS = 12 * 3600e3;
-  var SYNC_SETTLE = 30e3;
+  var SYNC_SETTLE = 30e3; /* só neste começo da visita a tela pode mostrar uma cópia em cache que o servidor ainda vai trocar */
 
   var S = {
     sessions: [],
@@ -25,8 +25,12 @@
     rcptState: Object.create(null),
     draft: "",
     query: "",
-    sent: [],
+    sent: [] /* sentStored + o que ainda está só em sentLocal */,
+    sentStored: [],
+    sentLocal: [],
+    sentShown: 0,
     db: null,
+    dbSince: 0,
     mcp: null,
     caps: { mcp: null, tools: null },
     syncTriggerId: "",
@@ -547,6 +551,16 @@
     });
     renderLive();
     renderNotice();
+    /* Um envio deixa de aparecer 12 horas depois. Com a página parada, é este relógio que tira a linha do cartão
+       e a marca do destinatário. */
+    var shown = countShown(now);
+    if (shown !== S.sentShown) {
+      S.sentShown = shown;
+      if (S.snap.loaded) {
+        renderBoard();
+        renderRecipients();
+      }
+    }
   }
 
   function openColumnMenu(colId, anchor) {
@@ -669,10 +683,15 @@
     return !!best && best.status === "unknown";
   }
 
-  /* Estado do destinatário. A marca de envio incerto vem do registro de envios, não só deste envio: ela continua
-     depois de trocar a lista ou recarregar a página, até um envio seguinte para a thread ser confirmado. */
+  /* Estado do destinatário. pending, sending e ok são o andamento do envio em curso; fail é a falha definitiva do
+     último envio pelo compositor. A marca de envio incerto vem só do registro de envios (que inclui o que esta
+     página acabou de enviar): continua depois de trocar a lista ou recarregar, e termina quando um envio seguinte
+     para a thread é confirmado, ou em 12 horas. Ela passa na frente de "não enviada": uma nova tentativa que
+     falha não diz se a anterior chegou. */
   function rcptStateOf(id) {
-    return S.rcptState[id] || (uncertainSent(id, Date.now()) ? "unknown" : null);
+    var mem = S.rcptState[id];
+    if (mem === "pending" || mem === "sending" || mem === "ok") return mem;
+    return uncertainSent(id, Date.now()) ? "unknown" : mem || null;
   }
 
   var RCPT_NOTE = {
@@ -694,7 +713,7 @@
   function renderRecipients() {
     var box = $("rcpts");
     if (!S.recipients.length) {
-      if (!box.classList.contains("none")) {
+      if (!box.classList.contains("none") || !box.firstChild) {
         box.className = "rcpts none";
         box.replaceChildren(document.createTextNode("Arraste threads para cá, ou use Responder num cartão"));
       }
@@ -792,22 +811,67 @@
 
   /* ---------- envio ---------- */
 
+  function sentKey(m) {
+    return m.sid + "|" + m.at + "|" + m.status;
+  }
+
+  function countShown(now) {
+    var k = 0;
+    S.sent.forEach(function (m) {
+      if (now - m.at < SENT_SHOW_MS) k++;
+    });
+    return k;
+  }
+
+  /* S.sent = o que o banco guarda + o que esta página registrou e o banco ainda não devolveu (gravação em curso
+     ou recusada). Um registro só sai da parte local quando a gravação foi aceita e a cópia do banco chegou: uma
+     gravação recusada não faz o envio sumir na próxima leitura da coleção. */
+  function mergeSent() {
+    var stored = Object.create(null);
+    S.sentStored.forEach(function (m) {
+      stored[sentKey(m)] = true;
+    });
+    S.sentLocal = S.sentLocal.filter(function (m) {
+      return !(m.saved && stored[sentKey(m)]);
+    });
+    S.sent = S.sentStored.concat(
+      S.sentLocal.filter(function (m) {
+        return !stored[sentKey(m)];
+      }),
+    );
+    S.sentShown = countShown(Date.now());
+  }
+
+  function showSent() {
+    if (!S.snap.loaded) return;
+    renderBoard();
+    renderRecipients(); /* a marca de envio incerto depende do registro */
+  }
+
+  /* O envio aparece na hora, sem esperar o banco devolver o registro. */
   function logSent(m) {
-    if (!S.db) {
-      S.sent = S.sent.concat([m]);
-      return;
-    }
+    /* O horário nunca fica atrás do último envio conhecido para a mesma thread (relógio corrigido para trás, ou
+       outro aparelho adiantado): é a ordem dos horários que diz qual foi o último. */
+    S.sent.forEach(function (x) {
+      if (x.sid === m.sid && x.at >= m.at) m.at = x.at + 1;
+    });
+    S.sentLocal.push(m);
+    mergeSent();
+    showSent();
+    if (!S.db) return;
     var doc = { sid: m.sid, title: clip(m.title, 200), text: String(m.text).slice(0, 1000), at: new Date(m.at).toISOString(), run_at: new Date(m.runAt).toISOString(), status: m.status };
     if (m.triggerId) doc.trigger_id = m.triggerId;
     if (m.error) doc.error = clip(m.error, 300);
     S.db
       .collection("sent")
       .add(doc)
-      .catch(function () {
-        S.sent = S.sent.concat([m]);
-        renderBoard();
-        renderRecipients();
-      });
+      .then(
+        function () {
+          m.saved = true;
+          mergeSent();
+        },
+        function () {}, /* recusada: o registro continua valendo nesta visita */
+      );
   }
 
   /* Agenda `text` em cada thread, uma chamada por vez. Nunca repete sozinho: criar tarefa é escrita. */
@@ -837,7 +901,8 @@
     var runAt = 0;
     var mark = function (id, state) {
       if (!fromComposer) return;
-      S.rcptState[id] = state;
+      if (state) S.rcptState[id] = state;
+      else delete S.rcptState[id];
       renderRecipients();
     };
     var chain = ids.reduce(function (p, id) {
@@ -859,15 +924,14 @@
             ok.push(id);
             runAt = req.runAt;
             mark(id, "ok");
-            /* Um envio confirmado depois do incerto encerra a marca, venha ele do compositor ou de um atalho. */
-            if (!fromComposer && S.rcptState[id] === "unknown") delete S.rcptState[id];
             logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: "scheduled", triggerId: Core.triggerIdOf(Core.payloadOf(res)) });
           },
           function (e) {
             var info = Core.errorInfo(e);
             failures.push(info);
-            mark(id, info.ambiguous ? "unknown" : "fail");
+            /* O envio incerto não fica no estado deste envio: quem marca o destinatário é o registro, gravado antes. */
             logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: info.ambiguous ? "unknown" : "failed", error: info.text });
+            mark(id, info.ambiguous ? null : "fail");
           },
         );
       });
@@ -895,7 +959,10 @@
         var hard = failures.length - unsure.length;
         var head = "";
         if (failures.length > 1) head = unsure.length ? (hard ? (hard === 1 ? "1 envio falhou e " : hard + " envios falharam e ") : "") + (unsure.length === 1 ? "1 ficou incerto. " : unsure.length + " ficaram incertos. ") : failures.length + " envios falharam. ";
-        toast(head + lead.text + (ok.length ? "" : left), "crit"); /* sem envio confirmado, é este aviso que conta quem ficou de fora */
+        var body = (head + lead.text).replace(/\s+$/, "");
+        /* Sem envio confirmado, é este aviso que conta quem ficou de fora. A mensagem do conector nem sempre termina em ponto. */
+        if (left && !ok.length) body += (/[.!?…]$/.test(body) ? "" : ".") + left;
+        toast(body, "crit");
       }
       renderDock();
       renderBoard();
@@ -940,7 +1007,7 @@
     if (!S.syncTriggerId) return toast(S.configError ? "Não consegui ler a configuração da sincronização. Recarregue o painel." : "A sincronização ainda não foi ligada a este painel. " + ask, S.configError ? "crit" : null);
     if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
     if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
-    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server, timer: 0, ticker: 0 };
+    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, provisional: !S.snap.server && Date.now() - S.dbSince < SYNC_SETTLE, timer: 0, ticker: 0 };
     renderSync();
     S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
       function () {
@@ -989,10 +1056,11 @@
     var snap = Core.parseSnapshot(data);
     var waiting = S.sync.state !== "idle";
     if (waiting && S.sync.provisional && !cached) {
-      /* A sincronização foi pedida antes de a leitura do servidor chegar (na tela havia só a cópia em cache, ou
-         nada). Esta leitura é o ponto de partida da espera, não o resultado dela. */
+      /* A sincronização foi pedida logo ao abrir, antes de a leitura do servidor chegar (na tela havia só a cópia
+         em cache, ou nada). Esta leitura é o ponto de partida da espera, a não ser que o snapshot dela tenha sido
+         gravado depois do clique: aí ela já é o resultado, e segue para a regra normal logo abaixo. */
       S.sync.provisional = false;
-      if (Date.now() - S.sync.since < SYNC_SETTLE) {
+      if (!(snap.syncedAt > S.sync.since)) {
         S.sync.baseline = snap.syncedAt;
         waiting = false;
       }
@@ -1028,6 +1096,7 @@
           return useExamples("Não consegui abrir o banco deste painel nesta visualização, então estes são dados de exemplo. Abra o painel no Claude para ver suas threads.");
         }
         S.db = db;
+        S.dbSince = Date.now();
         db.doc("deck/snapshot").onSnapshot(
           function (snap) {
             var cached = !!(snap.metadata && snap.metadata.fromCache);
@@ -1105,16 +1174,14 @@
           .onSnapshot(
             function (qs) {
               var now = Date.now();
-              S.sent = [];
+              S.sentStored = [];
               qs.docs.forEach(function (d) {
                 var v = d.data() || {};
                 var at = Date.parse(v.at) || 0;
-                if (now - at <= SENT_KEEP_MS && Core.isSessionId(v.sid)) S.sent.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
+                if (now - at <= SENT_KEEP_MS && Core.isSessionId(v.sid)) S.sentStored.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
               });
-              if (S.snap.loaded) {
-                renderBoard();
-                renderRecipients(); /* a marca de envio incerto depende do registro */
-              }
+              mergeSent();
+              showSent();
             },
             function () {},
           );
