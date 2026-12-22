@@ -11,7 +11,7 @@
 
   var S = {
     sessions: [],
-    byId: {},
+    byId: Object.create(null),
     snap: { loaded: false, syncedAt: 0, missing: false, slow: false, error: "" },
     example: false,
     exampleWhy: "",
@@ -19,8 +19,9 @@
     layoutReady: false,
     layoutRev: 0,
     layoutSaved: 0,
+    layoutGen: 0,
     recipients: [],
-    rcptState: {},
+    rcptState: Object.create(null),
     draft: "",
     query: "",
     sent: [],
@@ -30,6 +31,9 @@
     syncTriggerId: "",
     sync: { state: "idle", since: 0, baseline: 0, timer: 0, ticker: 0 },
     sending: false,
+    sendCancel: null,
+    restore: null,
+    configLoaded: false,
   };
 
   var $ = function (id) {
@@ -182,7 +186,7 @@
 
   function setSessions(list) {
     S.sessions = list;
-    S.byId = {};
+    S.byId = Object.create(null);
     list.forEach(function (s) {
       S.byId[s.id] = s;
     });
@@ -198,10 +202,18 @@
     renderBoard();
     renderSnips();
     saveLayoutSoon();
-    if (S.db && S.layoutBroken && !S.layoutWarned) {
-      S.layoutWarned = true;
-      toast("Não consegui ler o arranjo salvo, então esta mudança vale só nesta visita.", "crit");
-    }
+    warnLayoutUnsaved();
+  }
+
+  /* Avisa, uma vez, que há mudança de arranjo que não está sendo salva porque o arranjo salvo não pôde ser lido. */
+  function warnLayoutUnsaved() {
+    if (!S.db || !S.layoutBroken || S.layoutWarned || S.layoutRev === S.layoutSaved) return;
+    S.layoutWarned = true;
+    toast("Não consegui ler o arranjo salvo, então esta mudança vale só nesta visita.", "crit");
+  }
+  function layoutUnreadable() {
+    S.layoutBroken = true;
+    warnLayoutUnsaved(); /* a mudança pode ter sido feita antes de se saber que a leitura falhou */
   }
 
   var saveTimer = 0;
@@ -294,9 +306,14 @@
       tone = "warn";
     } else if (!S.snap.loaded && S.snap.slow) msg = "O banco deste painel ainda não respondeu. Continuo tentando: nada foi perdido.";
     else if (S.snap.loaded && S.snap.missing) msg = "Ainda não há snapshot das suas threads. Clique em Sincronizar, ou peça “atualiza o deck” na conversa com o Claude.";
-    else if (S.snap.loaded && Core.freshness(Date.now(), S.snap.syncedAt).level === "stale") {
-      msg = "O snapshot tem mais de 3 horas: o estado das threads pode ter mudado. Sincronize para atualizar.";
-      tone = "warn";
+    else if (S.snap.loaded) {
+      var f = Core.freshness(Date.now(), S.snap.syncedAt);
+      if (f.level === "stale") {
+        msg = f.future
+          ? "O horário do snapshot está adiantado em relação ao relógio deste dispositivo, então não dá para saber a idade dele. Sincronize para atualizar."
+          : "O snapshot tem mais de 3 horas: o estado das threads pode ter mudado. Sincronize para atualizar.";
+        tone = "warn";
+      }
     }
     if (box.dataset.msg === msg && box.dataset.tone === tone && box.hidden === !msg) return; /* nada mudou: não reanuncia */
     box.hidden = !msg;
@@ -381,7 +398,7 @@
     return h("div", { class: "empty" }, h("div", { class: "tile" }, icon(iconName, 24)), h("h3", { text: title }), h("p", { text: text }));
   }
 
-  var colEls = {};
+  var colEls = Object.create(null); /* ids de coluna vêm do banco: "constructor" não pode achar Object.prototype */
   function buildColumn(col) {
     var meta = Core.columnMeta(col);
     var count = h("span", { class: "col-count", title: "Threads nesta coluna" });
@@ -517,9 +534,12 @@
         setLayout(Core.removeColumn(S.layout, colId));
         var next = neighbor && colEls[neighbor] ? colEls[neighbor].root.querySelector(".col-head .icon-btn") : null;
         (next || $("btn-addcol")).focus();
+        var gen = S.layoutGen;
         toast("Coluna removida.", null, {
           action: "Desfazer",
           onAction: function () {
+            /* Se o arranjo foi trocado por um vindo do banco, as colunas de antes já não são as salvas. */
+            if (gen !== S.layoutGen) return toast("O arranjo mudou depois disso, então não dá mais para desfazer.");
             setLayout(Core.sanitizeLayout({ columns: before.columns, pins: S.layout.pins, snippets: S.layout.snippets }));
           },
         });
@@ -537,7 +557,7 @@
       addColumnAndShow({ type: "search", arg: q });
     };
     input.addEventListener("keydown", function (e) {
-      if (e.key !== "Enter" || e.isComposing) return;
+      if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return; /* 229: Enter que confirma a composição (Safari) */
       e.preventDefault();
       createSearch();
     });
@@ -596,22 +616,50 @@
     strip.scrollLeft = scroll;
   }
 
+  /* Estado do destinatário. A marca de envio incerto vem do registro de envios, não só deste envio:
+     assim ela continua lá depois de trocar a lista ou recarregar a página, enquanto o último envio for o incerto. */
+  function rcptStateOf(id) {
+    if (S.rcptState[id]) return S.rcptState[id];
+    var m = latestSent(id, Date.now());
+    return m && m.status === "unknown" ? "unknown" : null;
+  }
+
   function renderRecipients() {
     var box = $("rcpts");
-    if (!S.recipients.length) {
+    var rows = S.recipients.map(function (id) {
+      var s = S.byId[id];
+      return { id: id, title: s ? s.title : id, state: rcptStateOf(id) };
+    });
+    var sig = JSON.stringify([S.sending, rows]);
+    if (box.dataset.sig === sig) return; /* nada mudou: os nós ficam (o foco pode estar num deles) */
+    box.dataset.sig = sig;
+    if (!rows.length) {
       box.className = "rcpts none";
       box.replaceChildren(document.createTextNode("Arraste threads para cá, ou use Responder num cartão"));
       return;
     }
+    var active = document.activeElement;
+    var focused = active && box.contains(active) ? active.dataset.sid : "";
     box.className = "rcpts";
     box.replaceChildren.apply(
       box,
-      S.recipients.map(function (id) {
-        var s = S.byId[id];
-        var title = s ? s.title : id;
-        return h("span", { class: "rcpt", "data-state": S.rcptState[id] || null, title: S.rcptState[id] === "unknown" ? title + " · envio incerto: confira a thread antes de repetir" : title }, h("span", { text: title }), h("button", { type: "button", "data-act": "rcpt-del", "data-sid": id, "aria-label": "Tirar “" + clip(title, 40) + "” do envio" }, icon("x", 12)));
+      rows.map(function (r) {
+        /* Sendo enviada ou já enviada neste envio: não dá mais para tirar, então o X some. */
+        var locked = r.state === "sending" || (S.sending && r.state === "ok");
+        return h(
+          "span",
+          { class: locked ? "rcpt locked" : "rcpt", "data-state": r.state, title: r.state === "unknown" ? r.title + " · envio incerto: confira a thread antes de repetir" : r.title },
+          h("span", { text: r.title }),
+          locked ? null : h("button", { type: "button", "data-act": "rcpt-del", "data-sid": r.id, "aria-label": "Tirar “" + clip(r.title, 40) + "” do envio" }, icon("x", 12)),
+        );
       }),
     );
+    if (focused) {
+      var again = Array.prototype.filter.call(box.querySelectorAll('[data-act="rcpt-del"]'), function (b) {
+        return b.dataset.sid === focused;
+      })[0];
+      if (again) again.focus();
+    }
   }
 
   function updateSendUi() {
@@ -648,9 +696,11 @@
   }
 
   function addRecipient(sid, only) {
+    /* Durante um envio a lista só encolhe: trocar ou somar destinatários no meio mudaria quem recebe, sem aviso. */
+    if (S.sendCancel) return toast("Espere o envio em andamento terminar.");
     var why = Core.sendBlockReason(S.byId[sid]);
     if (why) return toast(why, "crit");
-    S.rcptState = {};
+    S.rcptState = Object.create(null);
     if (only) S.recipients = [sid];
     else if (S.recipients.indexOf(sid) === -1) S.recipients.push(sid);
     renderRecipients();
@@ -658,6 +708,7 @@
     renderBoard();
   }
   function removeRecipient(sid) {
+    if (S.sendCancel) S.sendCancel[sid] = true; /* tirada pelo usuário no meio do envio: se ainda não foi, não vai */
     S.recipients = S.recipients.filter(function (id) {
       return id !== sid;
     });
@@ -699,7 +750,8 @@
     }
     S.sending = true;
     if (fromComposer) {
-      S.rcptState = {};
+      S.sendCancel = Object.create(null);
+      S.rcptState = Object.create(null);
       ids.forEach(function (id) {
         S.rcptState[id] = "pending";
       });
@@ -710,29 +762,36 @@
     var failures = [];
     var skipped = 0;
     var runAt = 0;
+    var mark = function (id, state) {
+      if (!fromComposer) return;
+      S.rcptState[id] = state;
+      renderRecipients();
+    };
     var chain = ids.reduce(function (p, id) {
       return p.then(function () {
-        if (fromComposer && S.recipients.indexOf(id) === -1) return void skipped++; /* tirado da lista durante o envio */
+        /* Só pula quem o usuário tirou. Quem saiu da lista por outro motivo (snapshot novo) segue e falha com aviso. */
+        if (fromComposer && S.sendCancel[id]) return void skipped++;
         var s = S.byId[id];
         var req;
         try {
           req = Core.buildSendRequest(s, text, Date.now());
         } catch (e) {
           failures.push(Core.errorInfo(e));
-          S.rcptState[id] = "fail";
+          mark(id, "fail");
           return;
         }
+        mark(id, "sending");
         return S.mcp.callTool(SERVER, "create_trigger", req.input).then(
           function (res) {
             ok.push(id);
             runAt = req.runAt;
-            S.rcptState[id] = "ok";
+            mark(id, "ok");
             logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: "scheduled", triggerId: Core.triggerIdOf(Core.payloadOf(res)) });
           },
           function (e) {
             var info = Core.errorInfo(e);
             failures.push(info);
-            S.rcptState[id] = info.ambiguous ? "unknown" : "fail";
+            mark(id, info.ambiguous ? "unknown" : "fail");
             logSent({ sid: id, title: s.title, text: text, at: Date.now(), runAt: req.runAt, status: info.ambiguous ? "unknown" : "failed", error: info.text });
           },
         );
@@ -741,16 +800,18 @@
     return chain.then(function () {
       S.sending = false;
       if (fromComposer) {
+        S.sendCancel = null;
         S.recipients = S.recipients.filter(function (id) {
           return ok.indexOf(id) === -1;
         });
         if (!failures.length) {
-          S.rcptState = {};
-          if (S.draft === text) setDraft("", false); /* o que foi digitado durante o envio fica */
+          S.rcptState = Object.create(null);
+          if (ok.length && S.draft === text) setDraft("", false); /* só limpa o que foi enviado; o que foi digitado durante o envio fica */
         }
       }
-      if (ok.length) toast((ok.length === 1 ? "Mensagem agendada" : "Mensagem agendada em " + ok.length + " threads") + " · entra às " + Core.clock(runAt) + ".");
-      if (skipped && !ok.length && !failures.length) toast("Nada enviado: os destinatários saíram da lista.");
+      var left = !skipped ? "" : skipped === 1 ? " 1 thread tirada da lista não recebeu." : " " + skipped + " threads tiradas da lista não receberam.";
+      if (ok.length) toast((ok.length === 1 ? "Mensagem agendada" : "Mensagem agendada em " + ok.length + " threads") + " · entra às " + Core.clock(runAt) + "." + left);
+      else if (skipped && !failures.length) toast("Nada enviado: os destinatários saíram da lista.");
       if (failures.length) {
         var unsure = failures.filter(function (f) {
           return f.ambiguous;
@@ -799,10 +860,12 @@
     if (S.sync.state !== "idle") return;
     var ask = "Peça “atualiza o deck” na conversa com o Claude.";
     if (S.example) return toast("Sincronização desligada nos dados de exemplo.");
+    if (S.snap.error) return toast("O banco deste painel parou de responder. Recarregue a página antes de sincronizar.", "crit");
+    if (!S.syncTriggerId && S.db && !S.configLoaded) return toast("Ainda lendo a configuração da sincronização. Tente de novo em instantes.");
     if (!S.syncTriggerId) return toast(S.configError ? "Não consegui ler a configuração da sincronização. Recarregue o painel." : "A sincronização ainda não foi ligada a este painel. " + ask, S.configError ? "crit" : null);
     if (!S.mcp) return toast(S.caps.mcp === null ? "Ainda verificando o conector. Tente de novo em instantes." : "Esta visualização não tem acesso a conectores. " + ask, "crit");
     if (S.caps.tools && S.caps.tools.indexOf("fire_trigger") === -1) return toast("Esta página não consegue disparar a sincronização. " + ask, "crit");
-    S.sync = { state: "firing", since: Date.now(), baseline: Math.min(S.snap.syncedAt, Date.now()), timer: 0, ticker: 0 };
+    S.sync = { state: "firing", since: Date.now(), baseline: S.snap.syncedAt, timer: 0, ticker: 0 };
     renderSync();
     S.mcp.callTool(SERVER, "fire_trigger", { trigger_id: S.syncTriggerId }).then(
       function () {
@@ -835,11 +898,27 @@
     renderAll();
   }
 
+  /* Destinatários guardados numa recarga voltam uma vez só, quando as threads carregam, e só se nada foi escolhido
+     antes: restaurar depois sobrescreveria um Responder que o usuário acabou de clicar. */
+  function restoreRecipients() {
+    var keep = S.restore;
+    if (!keep || !S.sessions.length) return;
+    S.restore = null;
+    if (S.recipients.length) return;
+    S.recipients = keep.filter(function (id) {
+      return S.byId[id] && !Core.sendBlockReason(S.byId[id]);
+    });
+  }
+
   function applySnapshot(data) {
     var snap = Core.parseSnapshot(data);
-    var fresh = S.sync.state !== "idle" && snap.syncedAt > S.sync.baseline;
+    /* A sincronização terminou quando o horário do snapshot anda para a frente. Se o anterior já estava adiantado
+       em relação a este relógio, basta ele mudar: um horário correto viria "antes" do errado. */
+    var prev = S.sync.baseline;
+    var fresh = S.sync.state !== "idle" && snap.syncedAt > 0 && snap.syncedAt !== prev && (snap.syncedAt > prev || prev > S.sync.since);
     S.snap = { loaded: true, syncedAt: snap.syncedAt, missing: !data, slow: false, error: "" };
     setSessions(snap.sessions);
+    restoreRecipients();
     if (fresh) {
       stopSync();
       toast("Snapshot atualizado: " + snap.sessions.length + " threads.");
@@ -874,24 +953,34 @@
             settle();
             S.snap.loaded = true;
             S.snap.error = (e && e.code) || "erro";
+            if (S.sync.state !== "idle") {
+              /* Sem a leitura do snapshot não há como saber quando a sincronização termina. */
+              stopSync();
+              toast("Parei de esperar a sincronização: o banco deste painel parou de responder.", "crit");
+            }
             renderAll();
           },
         );
+        var layoutBase = ""; /* último arranjo vindo do banco que foi posto na tela (cache ou servidor) */
         db.doc("deck/layout").onSnapshot(
           function (snap) {
             var md = snap.metadata || {};
             if (md.hasPendingWrites) return;
             var dirty = S.layoutRev !== S.layoutSaved;
-            if (snap.exists && dirty && !S.layoutReady && !md.fromCache) {
-              /* Havia um arranjo salvo que ainda não tinha chegado: ele vale, a mudança precoce não. */
+            var stored = snap.exists ? Core.sanitizeLayout(snap.data()) : null;
+            var storedKey = stored ? JSON.stringify(stored) : "";
+            if (stored && dirty && !S.layoutReady && !md.fromCache && storedKey !== layoutBase) {
+              /* Havia um arranjo salvo que ainda não tinha chegado: ele vale, a mudança precoce não.
+                 (Mudança feita sobre uma cópia em cache igual a esta não cai aqui: ela é mantida e salva.) */
               S.layoutSaved = S.layoutRev;
               dirty = false;
               toast("Seu arranjo salvo acabou de carregar. A mudança feita antes disso não foi mantida.");
             }
-            if (snap.exists && !dirty) {
-              var next = Core.sanitizeLayout(snap.data());
-              if (JSON.stringify(next) !== JSON.stringify(S.layout)) {
-                S.layout = next;
+            if (stored && !dirty) {
+              layoutBase = storedKey;
+              if (storedKey !== JSON.stringify(S.layout)) {
+                S.layout = stored;
+                S.layoutGen++; /* invalida um "Desfazer" pendente, que regravaria colunas de antes desta carga */
                 renderBoard();
                 renderSnips();
               }
@@ -899,25 +988,28 @@
             if (!md.fromCache && !S.layoutReady) {
               S.layoutReady = true;
               S.layoutBroken = false;
+              S.layoutWarned = false;
               if (dirty) saveLayoutSoon();
             }
           },
           function () {
-            S.layoutBroken = true;
+            if (!S.layoutReady) layoutUnreadable(); /* depois de carregado, gravar continua funcionando */
           },
         );
         /* Sem resposta definitiva em 12 s, as mudanças de arranjo passam a avisar que não estão sendo salvas. */
         setTimeout(function () {
-          if (!S.layoutReady) S.layoutBroken = true;
+          if (!S.layoutReady) layoutUnreadable();
         }, LAYOUT_WAIT);
         db.doc("deck/config").onSnapshot(
           function (snap) {
             var id = snap.exists ? String((snap.data() || {}).sync_trigger_id || "") : "";
             S.syncTriggerId = /^trig_[A-Za-z0-9]+$/.test(id) ? id : "";
             S.configError = false;
+            S.configLoaded = true;
           },
           function () {
             S.configError = true;
+            S.configLoaded = true;
           },
         );
         db.collection("sent")
@@ -932,7 +1024,10 @@
                 var at = Date.parse(v.at) || 0;
                 if (now - at <= SENT_KEEP_MS && Core.isSessionId(v.sid)) S.sent.push({ sid: v.sid, text: String(v.text || ""), at: at, runAt: Date.parse(v.run_at) || at, status: String(v.status || "") });
               });
-              if (S.snap.loaded) renderBoard();
+              if (S.snap.loaded) {
+                renderBoard();
+                renderRecipients(); /* a marca de envio incerto depende do registro */
+              }
             },
             function () {},
           );
@@ -1224,6 +1319,13 @@
       }
     });
 
+    /* Depois de apagar um item, o foco vai para o vizinho. Sem vizinho, vai para a mensagem só quando a ação veio
+       do teclado: num toque, focar a caixa de texto abriria o teclado virtual por cima do quadro. */
+    var focusNext = function (el, e) {
+      if (el) el.focus();
+      else if (e.detail === 0) $("draft").focus();
+    };
+
     var snipAct = function (e) {
       var btn = near(e, "[data-act]");
       if (!btn) return;
@@ -1234,7 +1336,7 @@
         var at = S.layout.snippets.indexOf(snip.dataset.snip);
         setLayout(Core.removeSnippet(S.layout, snip.dataset.snip));
         var left = $("snips").querySelectorAll(".snip-x");
-        (left[Math.min(at, left.length - 1)] || $("draft")).focus();
+        focusNext(left[Math.min(at, left.length - 1)], e);
       } else if (act === "snip-save") {
         var next = Core.addSnippet(S.layout, S.draft);
         if (next !== S.layout) {
@@ -1263,7 +1365,7 @@
       var at = S.recipients.indexOf(btn.dataset.sid);
       removeRecipient(btn.dataset.sid);
       var left = $("rcpts").querySelectorAll('[data-act="rcpt-del"]');
-      (left[Math.min(at, left.length - 1)] || $("draft")).focus();
+      focusNext(left[Math.min(at, left.length - 1)], e);
     });
 
     var ta = $("draft");
@@ -1292,6 +1394,37 @@
     $("btn-sync").addEventListener("click", requestSync);
     $("btn-addcol").addEventListener("click", function (e) {
       openAddColumn(e.currentTarget);
+    });
+
+    /* Tecla segurada repete o keydown, e cada repetição acionaria o botão que tem o foco. Como o foco passa para o
+       vizinho depois de apagar, um Enter segurado apagaria a lista inteira. A repetição é ignorada nos botões e,
+       enquanto a tecla que acionou um botão não for solta, também onde o foco for parar. */
+    var heldKey = "";
+    document.addEventListener(
+      "keydown",
+      function (e) {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        var onButton = !!(e.target && e.target.closest && e.target.closest("button, [role=button]"));
+        if (!e.repeat) {
+          heldKey = onButton ? e.key : "";
+          return;
+        }
+        if (onButton || heldKey === e.key) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      true,
+    );
+    document.addEventListener(
+      "keyup",
+      function (e) {
+        if (e.key === heldKey) heldKey = "";
+      },
+      true,
+    );
+    window.addEventListener("blur", function () {
+      heldKey = "";
     });
 
     document.addEventListener("keydown", function (e) {
@@ -1328,6 +1461,7 @@
     if (typeof saved.draft === "string") S.draft = saved.draft.slice(0, Core.MAX_TEXT);
     if (typeof saved.query === "string") S.query = saved.query.slice(0, 80);
     var keep = Array.isArray(saved.recipients) ? saved.recipients.filter(Core.isSessionId) : [];
+    if (keep.length) S.restore = keep; /* voltam quando as threads carregarem (restoreRecipients) */
     $("draft").value = S.draft;
     $("q").value = S.query;
     bindUi();
@@ -1339,25 +1473,17 @@
       connectMcp();
       connectDesktop();
     });
-    /* destinatários guardados só voltam quando as threads carregarem */
-    if (keep.length) {
-      var wait = setInterval(function () {
-        if (!S.snap.loaded) return;
-        clearInterval(wait);
-        S.recipients = keep.filter(function (id) {
-          return S.byId[id] && !Core.sendBlockReason(S.byId[id]);
-        });
-        renderDock();
-        renderBoard();
-      }, 300);
-    }
     setInterval(tickTimes, 20000);
   }
 
   var hot = window.claude && window.claude.hot;
   if (hot && typeof hot.snapshot === "function") {
     hot.snapshot(function () {
-      return { draft: S.draft, query: S.query, recipients: S.recipients.slice() };
+      /* Quem já recebeu, ou está recebendo, não volta como destinatário depois da recarga: reenviar duplicaria a mensagem. */
+      var pending = (S.restore || S.recipients).filter(function (id) {
+        return S.rcptState[id] !== "ok" && S.rcptState[id] !== "sending";
+      });
+      return { draft: S.draft, query: S.query, recipients: pending };
     });
   }
   if (hot && typeof hot.ready === "function") hot.ready(start);

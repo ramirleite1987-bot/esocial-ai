@@ -19,7 +19,7 @@ Painel em colunas, no estilo "deck", para acompanhar as threads (sessões) do Cl
 Uma página de artifact não consegue listar sessões nem mandar mensagem direto para uma sessão. O painel contorna isso assim:
 
 1. **Leitura (snapshot).** Um agente do Claude lista as sessões e grava uma cópia no banco do artifact, no documento `deck/snapshot`: `{ synced_at, total, sessions: [...] }`. A página só lê esse documento, então o quadro é uma foto, não um espelho ao vivo. O topo mostra há quanto tempo foi a última sincronização.
-2. **Sincronizar.** O botão chama `fire_trigger` numa tarefa agendada sem horário (só dispara pelo botão), cujo id fica em `deck/config` como `{ sync_trigger_id }`. Essa tarefa acorda uma conversa do Claude que tem as ferramentas de listar sessões e de escrever no banco do artifact, e ela regrava o snapshot. A página percebe que terminou quando `synced_at` avança.
+2. **Sincronizar.** O botão chama `fire_trigger` numa tarefa agendada sem horário (só dispara pelo botão), cujo id fica em `deck/config` como `{ sync_trigger_id }`. Essa tarefa acorda uma conversa do Claude que tem as ferramentas de listar sessões e de escrever no banco do artifact, e ela regrava o snapshot. A página percebe que terminou quando `synced_at` avança. Se o banco parar de responder no meio da espera, o botão volta ao normal com um aviso.
 3. **Enviar mensagem.** Cada envio cria, com `create_trigger`, uma tarefa agendada de uso único ligada à sessão de destino (`persistent_session_id` + `run_once_at` no próximo minuto cheio). A mensagem entra na thread em 1 a 2 minutos.
 
 O arranjo de colunas, as threads fixadas e os atalhos ficam em `deck/layout`. O histórico recente de envios fica na coleção `sent`.
@@ -28,6 +28,9 @@ O arranjo de colunas, as threads fixadas e os atalhos ficam em `deck/layout`. O 
 
 - A mensagem chega como **tarefa agendada**, não como texto digitado pela pessoa. A thread executa o pedido, mas não trata isso como aprovação de uma pergunta de permissão pendente. Para aprovar algo, abra a thread no Claude (seta do cartão).
 - Threads arquivadas não recebem mensagem.
+- Durante um envio para várias threads, a lista de destinatários só encolhe: dá para tirar quem ainda não recebeu (o X some de quem está recebendo ou já recebeu), e Responder e Juntar esperam o envio terminar. O aviso final diz quantas ficaram de fora.
+- Um envio nunca é repetido sozinho. Quando o resultado fica incerto, a thread fica marcada no compositor e no cartão até o próximo envio para ela: confira a thread antes de repetir.
+- Se a página recarregar no meio de um envio, só voltam como destinatários as threads que ainda não tinham recebido.
 - Sessões criadas por tarefa agendada não têm as ferramentas de listar sessões nem de escrever no banco do artifact. Por isso a sincronização precisa acordar uma conversa comum, e não uma sessão nova a cada clique.
 - A sincronização relê todas as sessões da conta, arquivadas incluídas, então demora alguns minutos em contas com muitas sessões.
 
@@ -42,6 +45,8 @@ O arranjo de colunas, as threads fixadas e os atalhos ficam em `deck/layout`. O 
 Quase tudo que o arrasto faz também tem botão: Responder, Juntar e Fixar em cada cartão, e mover ou remover no menu de cada coluna. A exceção é a posição dentro de Fixadas: o botão Fixar sempre põe a thread no fim, e a ordem só muda arrastando.
 
 O painel só aceita arrastos que começaram nele. Um link, texto ou arquivo arrastado de fora não envia nem adiciona nada.
+
+O arrasto e a digitação com IME foram testados só no Chromium; em Firefox e Safari o comportamento não foi verificado.
 
 ## Testes
 
@@ -89,7 +94,7 @@ Cada item de `sessions` é a linha da listagem de sessões copiada sem alterar v
 
 A página nunca grava este documento, só o lê. Quem grava é o agente da sincronização, e ele deve incluir todas as sessões não arquivadas e as 25 arquivadas atualizadas mais recentemente. Por isso as colunas de concluídas e de todas as threads mostram só uma parte das arquivadas.
 
-- `synced_at`: o instante da gravação, em ISO 8601 UTC terminando em `Z` (por exemplo `2026-01-31T12:00:00Z`). A página também entende ISO sem fuso (contado como UTC) e época numérica em segundos ou milissegundos; qualquer outra coisa vale como "sem snapshot". Cada sincronização precisa gravar um `synced_at` maior que o anterior: é assim que a página sabe que terminou.
+- `synced_at`: o instante da gravação, em ISO 8601 UTC terminando em `Z` (por exemplo `2026-01-31T12:00:00Z`). A página também entende ISO sem fuso (contado como UTC) e época numérica em segundos ou milissegundos; qualquer outro texto (data em outro formato, número como texto) vale como "sem snapshot". Cada sincronização precisa gravar um `synced_at` maior que o anterior: é assim que a página sabe que terminou. Um horário mais de 5 minutos adiantado em relação ao relógio de quem vê aparece com aviso próprio, e nesse caso a página aceita como novo o próximo snapshot com horário diferente.
 - `created_at` e `updated_at`: no mesmo formato, como vêm da listagem.
 - `total`: quantas sessões a listagem devolveu ao todo. É informativo; hoje a página não o exibe.
 

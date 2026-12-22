@@ -31,12 +31,18 @@
     return Object.prototype.hasOwnProperty.call(map, key);
   }
   /* Instante em ms. Aceita ISO 8601 (sem fuso conta como UTC) e época numérica em segundos ou ms. */
+  var ISO_TIME = /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*([Zz]|[+-]\d{2}(?::?\d{2})?)?)?$/;
+  /* Horário em milissegundos. Aceita número (segundos ou milissegundos) e ISO 8601; sem fuso vale UTC.
+     Qualquer outro texto é 0: Date.parse sozinho aceitaria "5" ou "session 7", e leria no fuso local. */
   function ms(v) {
     if (typeof v === "number") return isFinite(v) && v > 0 ? (v < 1e11 ? v * 1000 : v) : 0;
-    var t = str(v).trim();
-    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(t)) t = t.replace(" ", "T") + "Z";
-    t = Date.parse(t);
-    return isFinite(t) ? t : 0;
+    var m = ISO_TIME.exec(str(v).trim());
+    if (!m) return 0;
+    var zone = (m[5] || "Z").toUpperCase();
+    if (/^[+-]\d{2}$/.test(zone)) zone += ":00";
+    else if (/^[+-]\d{4}$/.test(zone)) zone = zone.slice(0, 3) + ":" + zone.slice(3);
+    var t = Date.parse(m[1] + "T" + (m[2] || "00:00") + ":" + (m[3] || "00") + "." + ((m[4] || "") + "000").slice(0, 3) + zone);
+    return isFinite(t) && t > 0 ? t : 0;
   }
   function clone(v) {
     return JSON.parse(JSON.stringify(v));
@@ -492,7 +498,8 @@
     if (d < 86400e3) return "há " + Math.max(1, Math.floor(d / 3600e3)) + " h";
     /* De um dia em diante vale o calendário local: "ontem" é o dia anterior, não "entre 24 e 48 horas". */
     var days = Math.round((dayStart(now) - dayStart(then)) / 86400e3);
-    if (days <= 1) return "ontem";
+    if (days <= 0) return "há " + Math.floor(d / 3600e3) + " h"; /* mesmo dia: só no dia de 25 h em que o relógio atrasa */
+    if (days === 1) return "ontem";
     if (days < 7) return "há " + days + " d";
     var t = new Date(then);
     var out = pad2(t.getDate()) + "/" + pad2(t.getMonth() + 1);
@@ -507,7 +514,7 @@
 
   function freshness(now, syncedAt) {
     if (!syncedAt) return { level: "none", label: "sem snapshot" };
-    if (syncedAt - now > 5 * 60e3) return { level: "stale", label: "snapshot com horário no futuro" };
+    if (syncedAt - now > 5 * 60e3) return { level: "stale", label: "snapshot com horário no futuro", future: true };
     var age = Math.max(0, now - syncedAt);
     var level = age < 15 * 60e3 ? "fresh" : age < 3 * 3600e3 ? "aging" : "stale";
     return { level: level, label: "sincronizado " + relTime(now, syncedAt) };

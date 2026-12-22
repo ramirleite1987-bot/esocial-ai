@@ -55,6 +55,8 @@ function runtime(seed) {
   };
   const delay = seed.delay || {};
   const broken = seed.errors || [];
+  const errorAfter = seed.errorAfter || {}; /* erro de leitura que demora a chegar (ms) */
+  const errorLate = seed.errorLate || {}; /* a leitura funciona e o listener morre depois (ms) */
   const db = {
     doc(p) {
       return {
@@ -72,15 +74,18 @@ function runtime(seed) {
           emit(p);
         },
         onSnapshot(next, err) {
-          if (broken.includes(p)) {
-            setTimeout(() => err && err({ code: "unavailable" }), 0);
+          if (broken.includes(p) || errorAfter[p]) {
+            setTimeout(() => err && err({ code: "unavailable" }), errorAfter[p] || 0);
             return () => {};
           }
           (docL[p] = docL[p] || []).push(next);
-          /* cacheFirst: primeiro chega uma leitura vazia do cache, depois a do servidor. */
+          if (errorLate[p]) setTimeout(() => err && err({ code: "unavailable" }), errorLate[p]);
+          /* cacheFirst: primeiro chega uma leitura vazia do cache, depois a do servidor.
+             cacheData: o cache já guarda uma cópia do documento, que chega antes da do servidor. */
           const cached = (seed.cacheFirst || []).includes(p);
-          if (cached) setTimeout(() => next({ id: p.split("/").pop(), exists: false, data: () => undefined, metadata: { fromCache: true, hasPendingWrites: false } }), 0);
-          setTimeout(() => next(docSnap(p)), delay[p] || (cached ? 400 : 0));
+          const copy = (seed.cacheData || {})[p];
+          if (cached || copy) setTimeout(() => next({ id: p.split("/").pop(), exists: !!copy, data: () => (copy ? clone(copy) : undefined), metadata: { fromCache: true, hasPendingWrites: false } }), 0);
+          setTimeout(() => next(docSnap(p)), delay[p] || (cached || copy ? 400 : 0));
           return () => {};
         },
       };
@@ -184,10 +189,12 @@ async function open(opts = {}) {
   if (opts.runtime !== false) {
     const store = { "deck/snapshot": snapshot(), "deck/config": { sync_trigger_id: "trig_sync01" }, ...(opts.store || {}) };
     Object.keys(store).forEach((k) => store[k] === null && delete store[k]);
-    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, desktop: opts.desktop, cacheFirst: opts.cacheFirst, hot: opts.hot });
+    await page.addInitScript(runtime, { store, mcp: opts.mcp !== false, tools: opts.tools || ["create_trigger", "fire_trigger"], delay: opts.delay, errors: opts.errors, errorAfter: opts.errorAfter, errorLate: opts.errorLate, desktop: opts.desktop, cacheFirst: opts.cacheFirst, cacheData: opts.cacheData, hot: opts.hot });
   }
   await page.goto(PAGE);
-  await page.waitForSelector(opts.runtime === false ? ".notice:not([hidden])" : ".card", { timeout: 8000 });
+  /* wait: seletor a esperar antes de devolver a página (false = não esperar nada). */
+  const wait = opts.wait === undefined ? (opts.runtime === false ? ".notice:not([hidden])" : ".card") : opts.wait;
+  if (wait) await page.waitForSelector(wait, { timeout: 8000 });
   return { page, errors, close: () => ctx.close() };
 }
 const cardsIn = (page, col) => page.locator(`.col[data-col="${col}"] .card .card-title`).allTextContents();
@@ -218,7 +225,9 @@ test("com snapshot: distribui as threads pelas colunas e nunca interpreta HTML d
   assert.equal(await page.locator(".card img, .card b:not(.sent b)").count(), 0);
   assert.equal(await page.evaluate(() => window.__xss), undefined);
   assert.equal(await page.locator("#live").textContent(), "1 trabalhando · 1 pede você · sincronizado há 2 min");
-  assert.equal(await page.locator("#live-text").textContent(), "1 trabalhando · 1 pede você", "o tempo relativo fica fora da região anunciada");
+  assert.equal(await page.locator("#live-text").textContent(), "1 trabalhando · 1 pede você");
+  assert.equal(await page.evaluate(() => document.getElementById("live-age").closest("[aria-live], [role=status], [role=alert]")), null, "o tempo relativo, que muda a cada minuto, fica fora da região anunciada");
+  assert.equal(await page.locator("#live-text").getAttribute("aria-live"), "polite");
   assert.equal(await page.locator("#notice").isHidden(), true);
   assert.equal(await page.locator('.col[data-col="needs"] .ask').textContent(), "Pede vocêPosso seguir?");
   assert.equal(await page.locator('.col[data-col="done"] [data-act="reply"]').isDisabled(), true, "arquivada não recebe mensagem");
@@ -376,16 +385,25 @@ test("estados degradados: sem conector, sem ferramenta, sem snapshot e sem taref
   assert.equal((await s.page.evaluate(() => window.__calls)).length, 0);
   await s.close();
 
-  const ctx = await browser.newContext();
-  const page = await ctx.newPage();
-  await page.addInitScript(runtime, { store: {}, mcp: true, tools: ["create_trigger", "fire_trigger"] });
-  await page.goto(PAGE);
-  await page.waitForSelector(".notice:not([hidden])");
-  assert.match(await page.locator("#notice").textContent(), /Ainda não há snapshot/);
-  assert.equal(await page.locator(".card").count(), 0);
-  await page.waitForTimeout(900); /* passa do atraso de 500 ms do salvamento do arranjo */
-  assert.deepEqual(await page.evaluate(() => window.__writes), [], "nada é gravado só por abrir a página");
-  await ctx.close();
+  s = await open({ delay: { "deck/config": 5000 } });
+  await s.page.click("#btn-sync");
+  assert.match(await s.page.locator(".toast").textContent(), /Ainda lendo a configuração da sincronização/, "configuração que ainda não chegou não é o mesmo que não configurada");
+  assert.equal((await s.page.evaluate(() => window.__calls)).length, 0);
+  await s.close();
+
+  s = await open({ errors: ["deck/config"] });
+  await s.page.waitForTimeout(100);
+  await s.page.click("#btn-sync");
+  assert.match(await s.page.locator('.toast[data-tone="crit"]').textContent(), /Não consegui ler a configuração da sincronização/, "erro de leitura não se confunde com sincronização não ligada");
+  assert.equal((await s.page.evaluate(() => window.__calls)).length, 0);
+  await s.close();
+
+  s = await open({ store: { "deck/snapshot": null, "deck/config": null }, wait: ".notice:not([hidden])" });
+  assert.match(await s.page.locator("#notice").textContent(), /Ainda não há snapshot/);
+  assert.equal(await s.page.locator(".card").count(), 0);
+  await s.page.waitForTimeout(900); /* passa do atraso de 500 ms do salvamento do arranjo */
+  assert.deepEqual(await s.page.evaluate(() => window.__writes), [], "nada é gravado só por abrir a página");
+  await s.close();
 });
 
 test("layout salvo é restaurado, e lixo no banco não quebra a página", async () => {
@@ -420,11 +438,12 @@ test("envio em andamento: destinatário tirado não recebe e o texto digitado en
   await page.evaluate(() => (window.__delay = 500));
   await page.click("#btn-send");
   await page.waitForFunction(() => window.__calls.length === 1);
-  await page.locator('.rcpt [data-act="rcpt-del"]').nth(1).click();
+  await page.locator('.rcpt[data-state="pending"] [data-act="rcpt-del"]').click();
   await page.fill("#draft", "Segunda, ainda não enviada.");
   await page.waitForFunction(() => document.getElementById("btn-send").textContent !== "Enviando…");
   const calls = await page.evaluate(() => window.__calls);
   assert.equal(calls.length, 1, "a thread tirada da lista não recebe a mensagem");
+  assert.match(await page.locator(".toast", { hasText: "Mensagem agendada" }).textContent(), /1 thread tirada da lista não recebeu/, "o aviso diz que uma ficou de fora");
   assert.equal(calls[0].input.persistent_session_id, "session_teste01xyz");
   assert.equal(calls[0].input.prompt, "Primeira.");
   assert.equal(await page.inputValue("#draft"), "Segunda, ainda não enviada.");
@@ -465,6 +484,8 @@ test("registro de envios cheio: o envio novo continua aparecendo no cartão", as
   await page.keyboard.press("Control+Enter");
   await page.waitForSelector('.col[data-col="needs"] .sent');
   assert.match(await page.locator('.col[data-col="needs"] .sent').textContent(), /Você · agendada para \d\d:\d\dPode seguir\./);
+  await page.waitForTimeout(300);
+  assert.deepEqual((await page.evaluate(() => window.__writes)).filter((w) => w.startsWith("del:")), [], "entrada dentro do prazo não é apagada pela limpeza");
   assert.deepEqual(errors, []);
   await close();
 });
@@ -529,6 +550,15 @@ test("arrasto que não terminou não vaza: arrasto de fora é ignorado e o próx
   /* Um arrasto novo que não é do deck limpa a sobra. */
   await page.locator("#link-new").evaluate((el) => el.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() })));
   assert.equal(await page.evaluate(() => /drag-/.test(document.body.className)), false);
+  /* O dragend de um nó que já saiu da página não chega ao document: o próprio nó precisa limpar. */
+  await page.locator(".snip").first().evaluate((el) => {
+    window.__dragged = el;
+    el.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+  });
+  await page.evaluate((s) => window.__setDoc("deck/snapshot", s), snapshot());
+  assert.deepEqual(await page.evaluate(() => [window.__dragged.isConnected, document.body.classList.contains("drag-snippet")]), [false, true], "o nó arrastado foi redesenhado com o arrasto em curso");
+  await page.evaluate(() => window.__dragged.dispatchEvent(new DragEvent("dragend", { bubbles: true })));
+  assert.equal(await page.evaluate(() => /drag-/.test(document.body.className)), false, "soltar depois do redesenho limpa o estado");
   await page.waitForTimeout(5600);
   assert.equal((await page.evaluate(() => window.__calls)).length, 0);
   await close();
@@ -578,6 +608,7 @@ test("atalhos, destinatários e colunas: guardar, apagar, tirar e remover", asyn
   assert.equal(await page.locator(".rcpt").count(), 1);
   await page.locator('.rcpt [data-act="rcpt-del"]').click();
   assert.equal(await page.locator(".rcpt").count(), 0);
+  assert.notEqual(await page.evaluate(() => document.activeElement.id), "draft", "com mouse ou toque, tirar o último não foca a caixa de mensagem (abriria o teclado virtual)");
   await page.locator('.col[data-col="review"] .col-head .icon-btn').click();
   await page.getByRole("menuitem", { name: /Remover coluna/ }).click();
   assert.deepEqual(await colOrder(page), ["needs"]);
@@ -630,12 +661,18 @@ test("barra de atalhos: Guardar mensagem fica à vista em tela estreita e atalho
 });
 
 test("contraste: texto discreto e aviso de erro passam de 4,5:1 nos dois temas", async () => {
-  for (const scheme of ["dark", "light"]) {
+  /* Cada tema vale pela preferência do sistema e também forçado por data-theme: os tokens escuros estão escritos duas vezes. */
+  for (const [scheme, forced] of [["dark", ""], ["light", ""], ["light", "dark"], ["dark", "light"]]) {
     const { page, close } = await open({ scheme, errors: ["deck/layout"] });
+    if (forced) await page.evaluate((t) => (document.documentElement.dataset.theme = t), forced);
     await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
     await page.waitForSelector('.toast[data-tone="crit"]');
+    await page.click("#btn-addcol");
     const ratios = await page.evaluate(() => {
-      const rgb = (c) => c.match(/[\d.]+/g).map(Number);
+      const rgb = (c) => {
+        const v = c.match(/[\d.]+/g).map(Number);
+        return /^color\(srgb/.test(c) ? [v[0] * 255, v[1] * 255, v[2] * 255, v[3] === undefined ? 1 : v[3]] : v; /* color-mix devolve frações */
+      };
       const lum = ([r, g, b]) => {
         const f = (v) => ((v /= 255) <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
         return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
@@ -647,15 +684,26 @@ test("contraste: texto discreto e aviso de erro passam de 4,5:1 nos dois temas",
         }
         return [255, 255, 255];
       };
-      const ratio = (sel) => {
+      const ratio = (sel, pseudo) => {
         const el = document.querySelector(sel);
-        const a = lum(rgb(getComputedStyle(el).color));
+        const a = lum(rgb(getComputedStyle(el, pseudo || null).color));
         const b = lum(bgOf(el));
         return Math.round(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)) * 100) / 100;
       };
-      return { hint: ratio("#dock-hint"), meta: ratio(".card .meta"), handle: ratio(".card .handle"), toast: ratio('.toast[data-tone="crit"]'), empty: ratio(".rcpts.none") };
+      return {
+        hint: ratio("#dock-hint"),
+        meta: ratio(".card .meta"),
+        handle: ratio(".card .handle"),
+        toast: ratio('.toast[data-tone="crit"]'),
+        empty: ratio(".rcpts.none"),
+        busca: ratio("#new-search", "::placeholder"),
+        mensagem: ratio("#draft", "::placeholder"),
+        filtro: ratio("#q", "::placeholder"),
+        pede: ratio(".ask .eyebrow"),
+        esperando: ratio('.state[data-b="blocked"]'),
+      };
     });
-    Object.entries(ratios).forEach(([name, r]) => assert.ok(r >= 4.5, scheme + ": " + name + " tem contraste " + r));
+    Object.entries(ratios).forEach(([name, r]) => assert.ok(r >= 4.5, scheme + (forced ? " forçado para " + forced : "") + ": " + name + " tem contraste " + r));
     await close();
   }
 });
@@ -727,17 +775,316 @@ test("recarga da página: rascunho, filtro e destinatários guardados voltam", a
 });
 
 test("leitura vinda do cache não vira aviso de falta de snapshot", async () => {
-  const ctx = await browser.newContext();
-  const page = await ctx.newPage();
-  await page.addInitScript(runtime, { store: { "deck/snapshot": snapshot() }, mcp: true, tools: ["create_trigger", "fire_trigger"], cacheFirst: ["deck/snapshot"], delay: { "deck/snapshot": 2000 } });
-  await page.goto(PAGE);
+  const { page, close } = await open({ cacheFirst: ["deck/snapshot"], delay: { "deck/snapshot": 2000 }, wait: false });
   await page.waitForFunction(() => document.getElementById("live-text").textContent !== "abrindo…");
   await page.waitForTimeout(300);
   assert.equal(await page.locator("#notice").isHidden(), true, "a leitura vazia do cache ainda não é definitiva");
   assert.equal(await page.locator(".card").count(), 0);
   await page.waitForSelector(".card");
   assert.equal(await page.locator("#notice").isHidden(), true);
-  await ctx.close();
+  await close();
+});
+
+test("coluna cujo id é um nome herdado de Object (“constructor”) aparece e não quebra o quadro", async () => {
+  const layout = { v: 1, columns: [{ id: "constructor", type: "all" }, { id: "needs", type: "needs" }, { id: "pinned", type: "pinned" }], pins: [], snippets: ["Atalho salvo"] };
+  const { page, errors, close } = await open({ store: { "deck/layout": layout } });
+  await page.waitForFunction(() => document.querySelectorAll(".snip").length === 1, null, { timeout: 5000 }).catch(() => {});
+  assert.deepEqual(errors, []);
+  assert.deepEqual(await colOrder(page), ["constructor", "needs", "pinned"]);
+  assert.ok((await cardsIn(page, "constructor")).length >= 4);
+  assert.deepEqual(await page.locator(".snip").evaluateAll((els) => els.map((e) => e.dataset.snip)), ["Atalho salvo"]);
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForFunction(() => (window.__store["deck/layout"].pins || []).join() === "session_teste01xyz", null, { timeout: 5000 });
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+const pickTwoAndSend = async (page, text) => {
+  await page.locator('.col[data-col="needs"] [data-act="pick"]').click();
+  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
+  await page.fill("#draft", text);
+  await page.evaluate(() => (window.__delay = 500));
+  await page.click("#btn-send");
+  await page.waitForFunction(() => window.__calls.length === 1);
+};
+const sendDone = (page) => page.waitForFunction(() => document.getElementById("btn-send").textContent !== "Enviando…");
+
+test("envio em andamento: Responder em outro cartão espera, e todos os escolhidos recebem", async () => {
+  const { page, errors, close } = await open();
+  await pickTwoAndSend(page, "Rodem os testes.");
+  await page.locator('.col[data-col="working"] [data-act="reply"]').click();
+  assert.match(await page.locator(".toast").last().textContent(), /Espere o envio em andamento terminar/);
+  await page.locator('.col[data-col="working"] [data-act="pick"]').click();
+  assert.equal(await page.locator(".rcpt").count(), 2, "a lista de destinatários não muda no meio do envio");
+  await sendDone(page);
+  const calls = await page.evaluate(() => window.__calls);
+  assert.deepEqual(calls.map((c) => c.input.persistent_session_id), ["session_teste01xyz", "session_teste03xyz"], "os dois escolhidos recebem, e mais ninguém");
+  assert.equal(await page.inputValue("#draft"), "");
+  assert.equal(await page.locator(".rcpt").count(), 0);
+  /* Terminado o envio, Responder volta a valer. */
+  await page.locator('.col[data-col="working"] [data-act="reply"]').click();
+  assert.deepEqual(await page.locator(".rcpt > span").allTextContents(), ["Thread rodando"]);
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("envio em andamento: thread que some do snapshot vira falha avisada e o rascunho fica", async () => {
+  const { page, errors, close } = await open();
+  await pickTwoAndSend(page, "Rodem os testes.");
+  await page.evaluate((s) => window.__setDoc("deck/snapshot", s), { ...snapshot(), sessions: snapshot().sessions.filter((x) => x.id !== "session_teste03xyz") });
+  await sendDone(page);
+  assert.equal((await page.evaluate(() => window.__calls)).length, 1);
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /não está mais no snapshot/);
+  assert.equal(await page.inputValue("#draft"), "Rodem os testes.", "a mensagem que não chegou a todos continua no compositor");
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("Enter segurado num botão de apagar apaga um item só", async () => {
+  const snippets = ["Um.", "Dois.", "Três.", "Quatro."];
+  const { page, errors, close } = await open({ store: { "deck/layout": { v: 1, columns: [{ id: "needs", type: "needs" }, { id: "review", type: "bucket", arg: "review" }], pins: [], snippets } } });
+  await page.waitForFunction(() => document.querySelectorAll(".snip").length === 4);
+  const hold = async (times) => {
+    for (let i = 0; i < times; i++) await page.keyboard.down("Enter"); /* da segunda vez em diante o keydown vem marcado como repetição */
+    await page.keyboard.up("Enter");
+  };
+  const snips = () => page.locator(".snip").evaluateAll((els) => els.map((e) => e.dataset.snip));
+  await page.locator(".snip-x").first().focus();
+  await hold(6);
+  assert.deepEqual(await snips(), snippets.slice(1), "a tecla segurada apaga um atalho, não a lista");
+  /* Apertos separados continuam valendo, um por vez. */
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await snips(), ["Quatro."]);
+  /* Último item: o foco vai para a mensagem, e a repetição não escreve linhas em branco nela. */
+  await page.fill("#draft", "abc");
+  await page.locator(".snip-x").first().focus();
+  await hold(5);
+  assert.deepEqual(await snips(), []);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "draft");
+  assert.equal(await page.inputValue("#draft"), "abc");
+  /* Solta a tecla, Enter volta a escrever na mensagem. */
+  await page.keyboard.press("Enter");
+  assert.equal(await page.inputValue("#draft"), "abc\n");
+  /* Destinatários: mesma regra. */
+  await page.locator('.col[data-col="needs"] [data-act="pick"]').click();
+  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
+  await page.locator('.rcpt [data-act="rcpt-del"]').first().focus();
+  await hold(5);
+  assert.deepEqual(await page.locator(".rcpt > span").allTextContents(), ["Thread pronta"]);
+  /* Guardar mensagem segurado não insere o atalho recém-criado de volta no rascunho. */
+  await page.fill("#draft", "Texto para guardar");
+  await page.locator("#btn-save-snip").focus();
+  await hold(5);
+  assert.deepEqual(await snips(), ["Texto para guardar"]);
+  assert.equal(await page.inputValue("#draft"), "Texto para guardar");
+  /* Busca salva: cria uma coluna só (o foco volta para o botão Coluna, que não é acionado pela repetição). */
+  await page.click("#btn-addcol");
+  await page.fill("#new-search", "pronta");
+  await hold(9);
+  assert.deepEqual(await colOrder(page), ["needs", "review", "search-pronta"]);
+  assert.equal(await page.locator("#pop").isHidden(), true);
+  /* Remover coluna: sai só a coluna pedida, e as vizinhas não mudam de lugar. */
+  await page.locator('.col[data-col="review"] .col-head .icon-btn').click();
+  await page.getByRole("menuitem", { name: /Remover coluna/ }).focus();
+  await hold(7);
+  assert.deepEqual(await colOrder(page), ["needs", "search-pronta"]);
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("celular: a linha de estado quebra como uma frase só", async () => {
+  const snap = snapshot();
+  snap.sessions = snap.sessions.concat([row(6, "Turno falhou", "FAILED", "IDLE", 5)]);
+  const { page, close } = await open({ viewport: { width: 390, height: 780 }, store: { "deck/snapshot": snap } });
+  const r = await page.evaluate(() => {
+    const rects = (id) => [...document.getElementById(id).getClientRects()];
+    const text = rects("live-text");
+    const age = rects("live-age");
+    return { textLastTop: text[text.length - 1].top, ageFirstTop: age[0].top, lines: new Set(text.concat(age).map((x) => Math.round(x.top))).size, gap: text[0].left - document.querySelector("#live .dot").getBoundingClientRect().right };
+  });
+  assert.ok(r.lines >= 2, "nesta largura a frase não cabe numa linha");
+  assert.ok(r.ageFirstTop >= r.textLastTop - 1, "o tempo relativo continua a frase em vez de virar um bloco ao lado dela");
+  assert.equal(Math.round(r.gap), 8, "um espaço só entre o ponto e o texto");
+  await close();
+});
+
+test("mudança feita antes de se saber que o arranjo não carrega também recebe o aviso", async () => {
+  /* Pelo prazo de 12 s. */
+  let s = await open({ clock: true, delay: { "deck/layout": 10 * 60e3 } });
+  await s.page.clock.runFor(5000);
+  await s.page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  assert.equal(await s.page.locator('.toast[data-tone="crit"]').count(), 0, "aos 5 s o arranjo ainda pode chegar");
+  await s.page.clock.runFor(8000);
+  assert.match(await s.page.locator('.toast[data-tone="crit"]').textContent(), /vale só nesta visita/);
+  assert.deepEqual(await s.page.evaluate(() => window.__writes), []);
+  await s.close();
+  /* Pelo erro de leitura que chega depois da mudança. */
+  s = await open({ errorAfter: { "deck/layout": 2500 } });
+  await s.page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  assert.equal(await s.page.locator('.toast[data-tone="crit"]').count(), 0);
+  await s.page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await s.page.locator('.toast[data-tone="crit"]').textContent(), /vale só nesta visita/);
+  assert.deepEqual(await s.page.evaluate(() => window.__writes), []);
+  await s.close();
+});
+
+test("Desfazer de coluna removida antes de o arranjo salvo chegar não regrava as colunas antigas", async () => {
+  const layout = { v: 1, columns: [{ id: "all", type: "all" }, { id: "needs", type: "needs" }], pins: [], snippets: ["Só este."] };
+  const { page, close } = await open({ clock: true, store: { "deck/layout": layout }, delay: { "deck/layout": 3000 } });
+  await page.locator('.col[data-col="done"] .col-head .icon-btn').click();
+  await page.getByRole("menuitem", { name: /Remover coluna/ }).click();
+  assert.equal((await colOrder(page)).length, 4);
+  await page.clock.runFor(3200);
+  assert.deepEqual(await colOrder(page), ["all", "needs"], "o arranjo salvo chegou e vale");
+  await page.locator(".toast", { hasText: "Coluna removida" }).getByRole("button", { name: "Desfazer" }).click();
+  assert.match(await page.locator(".toast").last().textContent(), /não dá mais para desfazer/);
+  assert.deepEqual(await colOrder(page), ["all", "needs"]);
+  await page.clock.runFor(900);
+  assert.deepEqual(await page.evaluate(() => window.__writes), [], "nada foi gravado por cima do arranjo salvo");
+  assert.deepEqual(await page.evaluate(() => window.__store["deck/layout"]), layout);
+  await close();
+});
+
+test("mudança feita sobre a cópia em cache do arranjo é mantida quando o servidor confirma a mesma cópia", async () => {
+  const layout = { v: 1, columns: [{ id: "all", type: "all" }, { id: "needs", type: "needs" }], pins: [], snippets: ["Só este."] };
+  let s = await open({ clock: true, store: { "deck/layout": layout }, cacheData: { "deck/layout": layout }, delay: { "deck/layout": 3000 } });
+  await s.page.waitForFunction(() => document.querySelectorAll(".col").length === 2);
+  await s.page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await s.page.clock.runFor(4000);
+  assert.equal(await s.page.locator(".toast", { hasText: "arranjo salvo acabou de carregar" }).count(), 0);
+  assert.deepEqual(await s.page.evaluate(() => window.__store["deck/layout"].pins), ["session_teste01xyz"], "a mudança foi salva");
+  assert.equal(await s.page.locator('.col[data-col="needs"] [data-act="pin"]').getAttribute("aria-pressed"), "true");
+  await s.close();
+  /* Cache desatualizado: aí vale o que está no servidor, e a mudança feita sobre a cópia velha não é gravada. */
+  const old = { ...layout, columns: [{ id: "needs", type: "needs" }] };
+  s = await open({ clock: true, store: { "deck/layout": layout }, cacheData: { "deck/layout": old }, delay: { "deck/layout": 3000 } });
+  await s.page.waitForFunction(() => document.querySelectorAll(".col").length === 1);
+  await s.page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await s.page.clock.runFor(4000);
+  assert.deepEqual(await colOrder(s.page), ["all", "needs"]);
+  assert.equal(await s.page.locator(".toast", { hasText: "arranjo salvo acabou de carregar" }).count(), 1);
+  assert.deepEqual(await s.page.evaluate(() => window.__writes), []);
+  await s.close();
+});
+
+test("snapshot com horário adiantado: aviso próprio, reentrega igual não encerra a sincronização, snapshot novo encerra", async () => {
+  for (const ahead of [90e3, 2 * 3600e3]) {
+    const future = new Date(Date.now() + ahead).toISOString();
+    const { page, close } = await open({ store: { "deck/snapshot": { ...snapshot(), synced_at: future } } });
+    if (ahead > 5 * 60e3) {
+      assert.match(await page.locator("#notice").textContent(), /adiantado em relação ao relógio/);
+      assert.doesNotMatch(await page.locator("#notice").textContent(), /mais de 3 horas/);
+      assert.match(await page.locator("#live-age").textContent(), /snapshot com horário no futuro/);
+    } else assert.equal(await page.locator("#notice").isHidden(), true, "pequena diferença de relógio não gera aviso");
+    await page.click("#btn-sync");
+    await page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+    await page.evaluate((s) => window.__setDoc("deck/snapshot", s), { ...snapshot(), synced_at: future, sessions: snapshot().sessions.slice(0, 3) });
+    await page.waitForFunction(() => document.querySelectorAll(".card").length === 3);
+    assert.match(await page.locator("#btn-sync").textContent(), /Sincronizando/, "o mesmo horário adiantado, reentregue, não encerra a espera");
+    await page.evaluate((s) => window.__setDoc("deck/snapshot", s), { ...snapshot(), synced_at: new Date().toISOString(), sessions: snapshot().sessions.slice(0, 2) });
+    await page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+    assert.match(await page.locator(".toast").last().textContent(), /Snapshot atualizado: 2 threads/);
+    await close();
+  }
+});
+
+test("limpeza do registro de envios: só o que passou de 14 dias, os 25 mais antigos por visita", async () => {
+  const store = {};
+  const day = 24 * 60;
+  const two = (i) => String(i).padStart(2, "0");
+  for (let i = 0; i < 30; i++) store["sent/velho" + two(i)] = { sid: "session_teste03xyz", text: "velha " + i, at: iso((20 + i) * day), run_at: iso((20 + i) * day), status: "scheduled" };
+  for (let i = 0; i < 5; i++) store["sent/novo" + i] = { sid: "session_teste03xyz", text: "nova " + i, at: iso(60 + i), run_at: iso(60 + i), status: "scheduled" };
+  const { page, errors, close } = await open({ store });
+  await page.waitForFunction(() => window.__writes.filter((w) => w.startsWith("del:")).length >= 25);
+  await page.waitForTimeout(400);
+  const dels = (await page.evaluate(() => window.__writes)).filter((w) => w.startsWith("del:")).sort();
+  assert.deepEqual(dels, Array.from({ length: 25 }, (_, i) => "del:sent/velho" + two(i + 5)), "apaga os 25 mais antigos e para");
+  const left = await page.evaluate(() => Object.keys(window.__store).filter((k) => k.startsWith("sent/")).sort());
+  assert.deepEqual(left, ["sent/novo0", "sent/novo1", "sent/novo2", "sent/novo3", "sent/novo4", "sent/velho00", "sent/velho01", "sent/velho02", "sent/velho03", "sent/velho04"]);
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("limite de fixadas: no limite, fixar avisa e nada é gravado", async () => {
+  const pins = Array.from({ length: 200 }, (_, i) => "session_fixada" + String(i).padStart(3, "0"));
+  const { page, close } = await open({ store: { "deck/layout": { v: 1, columns: [{ id: "needs", type: "needs" }], pins, snippets: [] } } });
+  await page.waitForFunction(() => document.querySelectorAll(".col").length === 1);
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForSelector('.toast[data-tone="crit"]');
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /Limite de 200 threads fixadas/);
+  assert.equal(await page.locator('.col[data-col="needs"] [data-act="pin"]').getAttribute("aria-pressed"), "false");
+  await page.waitForTimeout(700);
+  assert.deepEqual(await page.evaluate(() => window.__writes), []);
+  await close();
+});
+
+test("envio em andamento: os destinatários mostram o progresso, e uma recarga não devolve quem já recebeu", async () => {
+  const { page, errors, close } = await open({ hot: {} });
+  await pickTwoAndSend(page, "Resumo, por favor.");
+  const chips = () => page.locator(".rcpt").evaluateAll((els) => els.map((e) => [e.dataset.state || "", !!e.querySelector("button")]));
+  const carried = async () => (await page.evaluate(() => window.__hotSnapshot())).recipients;
+  assert.deepEqual(await chips(), [["sending", false], ["pending", true]], "quem está sendo enviada não tem mais o X");
+  assert.deepEqual(await carried(), ["session_teste03xyz"], "numa recarga agora, só quem ainda não recebeu volta");
+  await page.waitForFunction(() => window.__calls.length === 2);
+  assert.deepEqual(await chips(), [["ok", false], ["sending", false]]);
+  assert.deepEqual(await carried(), []);
+  await sendDone(page);
+  assert.equal(await page.locator(".rcpt").count(), 0);
+  assert.equal((await page.evaluate(() => window.__calls)).length, 2);
+  assert.deepEqual(errors, []);
+  await close();
+});
+
+test("recarga: destinatários guardados não passam por cima de um Responder recém-clicado", async () => {
+  const { page, close } = await open({ hot: { recipients: ["session_teste03xyz"] } });
+  assert.deepEqual(await page.locator(".rcpt > span").allTextContents(), ["Thread pronta"], "voltam junto com as threads, não depois");
+  await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+  await page.waitForTimeout(700);
+  assert.deepEqual(await page.locator(".rcpt > span").allTextContents(), ["Thread travada"]);
+  await close();
+});
+
+test("envio incerto: a marca no destinatário continua depois de juntar outra thread e de recarregar", async () => {
+  const { page, close } = await open();
+  await page.locator('.col[data-col="needs"] [data-act="reply"]').click();
+  await page.fill("#draft", "Pode seguir.");
+  await page.evaluate(() => (window.__failNext = { code: "upstream_error", message: "" }));
+  await page.click("#btn-send");
+  await page.waitForSelector('.rcpt[data-state="unknown"]');
+  await page.locator('.col[data-col="review"] [data-act="pick"]').first().click();
+  assert.deepEqual(await page.locator(".rcpt").evaluateAll((els) => els.map((e) => e.dataset.state || "")), ["unknown", ""]);
+  assert.match(await page.locator(".rcpt").first().getAttribute("title"), /envio incerto: confira a thread antes de repetir/);
+  const sent = await page.evaluate(() => Object.fromEntries(Object.entries(window.__store).filter(([k]) => k.startsWith("sent/"))));
+  assert.equal(Object.keys(sent).length, 1);
+  await close();
+  /* Depois de recarregar, a marca vem do registro de envios. */
+  const again = await open({ store: sent, hot: { draft: "Pode seguir.", recipients: ["session_teste01xyz"] } });
+  await again.page.waitForSelector('.rcpt[data-state="unknown"]');
+  assert.equal(await again.page.locator(".rcpt").count(), 1);
+  await again.close();
+});
+
+test("banco para de responder no meio da sincronização: o botão volta ao normal, com aviso", async () => {
+  const { page, close } = await open({ errorLate: { "deck/snapshot": 2500 } });
+  await page.click("#btn-sync");
+  await page.waitForFunction(() => /Sincronizando/.test(document.getElementById("btn-sync").textContent));
+  await page.waitForFunction(() => document.getElementById("btn-sync").textContent === "Sincronizar");
+  assert.match(await page.locator('.toast[data-tone="crit"]').textContent(), /Parei de esperar a sincronização/);
+  assert.match(await page.locator("#notice").textContent(), /parou de responder/);
+  /* Com o banco parado, pedir de novo não dispara nada: não haveria como saber quando termina. */
+  await page.click("#btn-sync");
+  assert.equal((await page.evaluate(() => window.__calls)).length, 1);
+  await close();
+});
+
+test("erro na leitura do arranjo depois de carregado: a mudança continua sendo salva, sem aviso falso", async () => {
+  const { page, close } = await open({ errorLate: { "deck/layout": 300 } });
+  await page.waitForTimeout(500);
+  await page.locator('.col[data-col="needs"] [data-act="pin"]').click();
+  await page.waitForFunction(() => ((window.__store["deck/layout"] || {}).pins || []).join() === "session_teste01xyz");
+  assert.equal(await page.locator('.toast[data-tone="crit"]').count(), 0);
+  await close();
 });
 
 test("capturas para revisão visual", { skip: !SHOTS }, async () => {
@@ -750,4 +1097,10 @@ test("capturas para revisão visual", { skip: !SHOTS }, async () => {
     await page.screenshot({ path: path.join(SHOTS, "real-" + scheme + ".png") });
     await close();
   }
+  /* Celular, com um envio em andamento: linha de estado em mais de uma linha e destinatários mostrando o progresso. */
+  const phone = await open({ viewport: { width: 390, height: 780 }, scheme: "light" });
+  await pickTwoAndSend(phone.page, "Resumo, por favor.");
+  await phone.page.screenshot({ path: path.join(SHOTS, "celular-enviando.png") });
+  await sendDone(phone.page);
+  await phone.close();
 });

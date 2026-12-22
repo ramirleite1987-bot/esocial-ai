@@ -2,7 +2,17 @@
 process.env.TZ = "UTC";
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const C = require("../deck-core.js");
+
+/* Este arquivo roda em UTC. Para a lógica que depende do fuso de quem vê, a função é avaliada num processo em outro fuso. */
+const inZone = (tz, body) =>
+  JSON.parse(
+    execFileSync(process.execPath, ["-e", "const C = require(" + JSON.stringify(require.resolve("../deck-core.js")) + "); const T = Date.parse; console.log(JSON.stringify((" + body + ")()))"], {
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8",
+    }),
+  );
 
 const NOW = Date.parse("2026-12-17T03:00:00Z");
 const raw = (over = {}) => ({
@@ -344,6 +354,10 @@ test("needsYou: erro e travada pedem você; rodando e arquivada não", () => {
   assert.equal(C.needsYou(runningAsked), false, "pergunta antiga não vale com a thread trabalhando");
   assert.equal(C.needsYou(archivedBlocked), false, "arquivada não recebe mensagem, então não pede");
   assert.equal(C.needsYou(idleAsked), true);
+  /* As duas metades da regra "trabalhando não pede", uma de cada vez. */
+  assert.equal(C.needsYou({ needsAction: "x", running: true, bucket: "review" }), false, "rodando, mesmo que o balde não diga");
+  assert.equal(C.needsYou({ needsAction: "x", running: false, bucket: "working" }), false, "balde trabalhando, mesmo que o estado não diga");
+  assert.equal(C.needsYou({ needsAction: "x", running: false, bucket: "review" }), true);
   assert.equal(C.counts([failed, runningAsked, archivedBlocked, idleAsked]).needs, 2);
   assert.equal(C.counts([failed]).failed, 1);
 });
@@ -378,7 +392,14 @@ test("synced_at: ISO com e sem fuso, época em segundos ou ms; lixo vira 0", () 
   assert.equal(at("2026-12-17T00:00:00-03:00"), NOW);
   assert.equal(at(NOW), NOW);
   assert.equal(at(NOW / 1000), NOW);
+  assert.equal(at("2026-12-17t03:00:00z"), NOW, "minúsculas valem");
+  assert.equal(at("2026-12-17T00:00:00-0300"), NOW, "fuso sem dois-pontos");
+  assert.equal(at("2026-12-17T03:00:00.123456+00:00"), NOW + 123, "fração longa é cortada em milissegundos");
+  assert.equal(at("2026-12-17T03:00"), NOW, "sem segundos");
+  assert.equal(at("2026-12-17"), Date.UTC(2026, 11, 17), "só a data");
   assert.equal(at({ seconds: 1 }), 0);
+  /* Date.parse sozinho aceitaria estes, alguns no fuso local: aqui tudo que não é ISO 8601 é 0. */
+  for (const junk of ["5", "session 7", "machine-id:abcd-1234", "12/17/2026 03:00:00", "Dec 17, 2026", "2026-13-45T00:00:00Z", "1066-10-14T00:00:00Z", ""]) assert.equal(at(junk), 0, JSON.stringify(junk));
   assert.equal(at("ontem"), 0);
   assert.equal(at(-5), 0);
   assert.equal(at(NaN), 0);
@@ -387,7 +408,9 @@ test("synced_at: ISO com e sem fuso, época em segundos ou ms; lixo vira 0", () 
 test("freshness: horário no futuro não conta como recém-sincronizado", () => {
   assert.equal(C.freshness(NOW, NOW - 60e3).level, "fresh");
   assert.equal(C.freshness(NOW, NOW + 60e3).level, "fresh", "pequena diferença de relógio é tolerada");
-  assert.deepEqual(C.freshness(NOW, NOW + 3 * 3600e3), { level: "stale", label: "snapshot com horário no futuro" });
+  assert.deepEqual(C.freshness(NOW, NOW + 3 * 3600e3), { level: "stale", label: "snapshot com horário no futuro", future: true });
+  assert.equal(C.freshness(NOW, NOW - 4 * 3600e3).level, "stale");
+  assert.equal(C.freshness(NOW, NOW - 4 * 3600e3).future, undefined, "velho não é o mesmo que adiantado");
   assert.equal(C.freshness(NOW, 0).level, "none");
 });
 
@@ -420,4 +443,38 @@ test("limites de atalhos e de fixadas são exportados e respeitados", () => {
   assert.equal(full.snippets.length, C.MAX_SNIPPETS);
   assert.equal(C.pin(full, "session_novafixada", null), full, "no limite, fixar devolve o mesmo layout");
   assert.notEqual(C.pin(full, pins[5], null), full, "reordenar uma já fixada continua valendo");
+});
+
+test("fuso de quem vê: “ontem” segue o calendário local e horário sem fuso continua sendo UTC", () => {
+  const sp = inZone(
+    "America/Sao_Paulo",
+    `() => ({
+      doisDias: C.relTime(T("2026-12-18T03:30:00Z"), T("2026-12-17T02:30:00Z")),
+      ontem: C.relTime(T("2026-12-18T02:30:00Z"), T("2026-12-17T01:30:00Z")),
+      semFuso: C.parseSnapshot({ synced_at: "2026-12-17 03:00:00", sessions: [] }).syncedAt,
+      minusculas: C.parseSnapshot({ synced_at: "2026-12-17t03:00:00", sessions: [] }).syncedAt,
+    })`,
+  );
+  /* 23:30 do dia 16 visto 00:30 do dia 18, em São Paulo: 25 horas, mas dois dias de calendário (em UTC seria "ontem"). */
+  assert.equal(sp.doisDias, "há 2 d");
+  assert.equal(sp.ontem, "ontem");
+  assert.equal(sp.semFuso, NOW, "não é lido no fuso local");
+  assert.equal(sp.minusculas, NOW);
+});
+
+test("dia de 25 horas e dia de 23 horas (mudança de horário) não confundem “ontem”", () => {
+  const ny = inZone(
+    "America/New_York",
+    `() => ({
+      mesmoDia: C.relTime(T("2026-11-02T04:50:00Z"), T("2026-11-01T04:10:00Z")),
+      ontem23h: C.relTime(T("2026-03-08T17:00:00Z"), T("2026-03-07T17:00:00Z")),
+      doisDias23h: C.relTime(T("2026-03-09T17:00:00Z"), T("2026-03-07T17:00:00Z")),
+      ontem25h: C.relTime(T("2026-11-02T17:00:00Z"), T("2026-11-01T15:00:00Z")),
+    })`,
+  );
+  /* 00:10 e 23:50 do mesmo domingo em que o relógio atrasa: 24 h 40 min depois, ainda é hoje. */
+  assert.equal(ny.mesmoDia, "há 24 h");
+  assert.equal(ny.ontem23h, "ontem");
+  assert.equal(ny.doisDias23h, "há 2 d");
+  assert.equal(ny.ontem25h, "ontem");
 });
